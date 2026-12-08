@@ -1,0 +1,152 @@
+"""camofox-files against a stand-in for the camofox plugin. Run from a Hermes checkout's Python:
+``python tests/test_camofox_files.py`` (with hermes-agent on sys.path) or ``pytest tests``."""
+
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("camofox_files", ROOT / "__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FakeClient:
+    """Records calls and answers the three camofox-browser file routes."""
+
+    def __init__(self, config):
+        self.config, self.calls = config, []
+        self.downloads, self.bodies, self.current_pdf = [], {}, None
+
+    def get_camofox_config(self):
+        return self.config
+
+    def tab_path(self, session, suffix):
+        return f"/tabs/{session['tab_id']}/{suffix}"
+
+    def user_params(self, session):
+        return {"userId": session["user_id"]}
+
+    def post(self, path, body):
+        self.calls.append(("POST", path, body))
+        if path.endswith("/fetch-current-resource"):
+            if self.current_pdf is None:
+                raise RuntimeError("415: Current resource is not a PDF")
+            did = f"pdf-{len(self.downloads)}"
+            self.downloads.append({"id": did, "filename": "document.pdf", "state": "completed"})
+            self.bodies[did] = self.current_pdf
+            return {"download": {"id": did}}
+        return {"ok": True, "via": "direct_input"}
+
+    def get(self, path, params=None):
+        return {"downloads": self.downloads}
+
+    def get_raw(self, path, params=None):
+        return SimpleNamespace(content=self.bodies[path.split("/")[-2]])
+
+
+def _env():
+    home = pathlib.Path(tempfile.mkdtemp())
+    os.environ["HERMES_HOME"] = str(home)
+    os.environ.pop("TERMINAL_ENV", None)
+    uploads = home / "uploads"
+    uploads.mkdir()
+    documents = home / "cache" / "documents"
+    documents.mkdir(parents=True)
+    client = FakeClient({"uploads_dir": str(uploads), "server_uploads_dir": "/data/uploads"})
+    session = {"tab_id": "t1", "user_id": "u1"}
+
+    def with_tab(task_id, body, read_only=False):
+        try:
+            return body(session)
+        except Exception as e:
+            return json.dumps({"success": False, "error": str(e)})
+
+    browser = SimpleNamespace(
+        client=client, policy=SimpleNamespace(redact_output=lambda v: v), check_camofox_configured=lambda: True,
+        _with_tab=with_tab, _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
+    plugin = _load()
+    plugin._camofox = lambda: browser
+    return plugin, client, home, uploads, documents
+
+
+def test_upload_stages_cache_file_and_sends_server_path():
+    plugin, client, _, uploads, documents = _env()
+    (documents / "cv.pdf").write_bytes(b"%PDF")
+    result = json.loads(plugin.handle_upload_file({"path": str(documents / "cv.pdf"), "ref": "@e7"}))
+    assert result == {"success": True, "uploaded": "cv.pdf", "via": "direct_input"}
+    _, path, body = client.calls[0]
+    assert path == "/tabs/t1/upload" and body["ref"] == "e7"
+    assert body["path"].startswith("/data/uploads/hermes-upload-") and body["path"].endswith("/cv.pdf")
+    assert (uploads / body["path"].removeprefix("/data/uploads/")).read_bytes() == b"%PDF"
+
+
+def test_upload_refuses_files_outside_the_cache():
+    plugin, client, home, _, documents = _env()
+    (home / ".env").write_text("KEY=1")
+    (documents / "link.txt").symlink_to(home / ".env")
+    for path in (home / ".env", documents / ".." / ".." / ".env", documents / "link.txt"):
+        result = json.loads(plugin.handle_upload_file({"path": str(path)}))
+        assert result["success"] is False and "Hermes cache" in result["error"]
+    assert not client.calls
+
+
+def test_upload_off_without_uploads_dir():
+    plugin, client, _, _, documents = _env()
+    client.config = {}
+    (documents / "a.txt").write_text("a")
+    assert "uploads_dir" in json.loads(plugin.handle_upload_file({"path": str(documents / "a.txt")}))["error"]
+    assert plugin.check_upload_available() is False
+
+
+def test_old_staging_dirs_are_pruned():
+    plugin, _, _, uploads, documents = _env()
+    old, other = uploads / "hermes-upload-old", uploads / "other"
+    old.mkdir(), other.mkdir()
+    for d in (old, other):
+        os.utime(d, (time.time() - 2 * 86400,) * 2)
+    (documents / "a.txt").write_text("a")
+    plugin.handle_upload_file({"path": str(documents / "a.txt")})
+    assert not old.exists() and other.exists()
+
+
+def test_downloads_saved_once_without_overwrite():
+    plugin, client, _, _, documents = _env()
+    (documents / "facture.pdf").write_bytes(b"old")
+    client.downloads = [{"id": "d1", "filename": "facture.pdf", "state": "completed"},
+                        {"id": "d2", "filename": "../../.env", "state": "completed"},
+                        {"id": "d3", "filename": "big.zip", "state": "in_progress"},
+                        {"id": "d4", "filename": "bad.pdf", "state": "failed", "failure": "canceled"}]
+    client.bodies = {"d1": b"new", "d2": b"x"}
+    result = json.loads(plugin.handle_get_downloads({}))
+    names = [f["filename"] for f in result["files"]]
+    assert names[0].startswith("facture-") and (documents / "facture.pdf").read_bytes() == b"old"
+    assert all(os.path.dirname(f["path"]) == str(documents) for f in result["files"])
+    assert result["in_progress"] == ["big.zip"] and result["failed"] == [{"filename": "bad.pdf", "error": "canceled"}]
+    again = json.loads(plugin.handle_get_downloads({}))
+    assert again["files"] == [] and again["in_progress"] == ["big.zip"]
+
+
+def test_current_pdf_is_captured_first():
+    plugin, client, _, _, documents = _env()
+    assert json.loads(plugin.handle_get_downloads({"current_pdf": True}))["success"] is False
+    client.current_pdf = b"%PDF-inline"
+    result = json.loads(plugin.handle_get_downloads({"current_pdf": "true"}))
+    assert result["files"][0]["filename"] == "document.pdf"
+    assert (documents / "document.pdf").read_bytes() == b"%PDF-inline"
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

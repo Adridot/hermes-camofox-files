@@ -1,0 +1,16 @@
+name: camofox-files
+label: Camofox files
+kind: standalone
+version: 0.1.0
+author: Adrien Didot
+homepage: https://github.com/Adridot/hermes-camofox-files
+requires_hermes: ">=0.23.6"
+requires_plugins:
+  - camofox
+description: >
+  File upload and download for the Camofox browser plugin: browser_upload_file attaches a file from
+  the Hermes cache to a form on the current Camofox tab, browser_get_downloads saves what the tab
+  downloaded (or the PDF it displays) into cache/documents. Needs the official camofox plugin.
+provides_tools:
+  - browser_upload_file
+  - browser_get_downloads

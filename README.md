@@ -1,0 +1,72 @@
+# camofox-files
+
+File upload and download for the [Camofox](https://github.com/NousResearch/hermes-official-plugins/tree/main/camofox)
+browser plugin of Hermes Agent. It adds two tools to the `camofox` toolset:
+
+- **`browser_upload_file(path, ref?)`** attaches a file to the file input of the current page, or to the
+  picker the element `ref` opens. Submit the form with `browser_click` as usual.
+- **`browser_get_downloads(current_pdf?)`** saves what the tab downloaded (after a click on a download link)
+  into `cache/documents` and returns the paths, which the agent can read or send back with `MEDIA:<path>`.
+  Each download is returned once per session. `current_pdf: true` first captures the PDF the tab displays
+  in the viewer, the common case of an invoice link that opens instead of downloading.
+
+They use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
+`/tabs/<id>/fetch-current-resource` (camofox-browser 1.19.0 or later), on the same tab and session as the
+other `browser_*` tools. They were proposed for the official plugin
+([hermes-official-plugins#665](https://github.com/NousResearch/hermes-official-plugins/pull/665)) and kept
+out of it so the official toolset stays small: install this plugin only if your agent fills forms or
+fetches documents.
+
+## Install
+
+```bash
+hermes plugins install camofox-files
+```
+
+The official `camofox` plugin must be installed and enabled, with `CAMOFOX_URL` set.
+
+## Setup
+
+Downloads need nothing more. Upload needs a folder shared with the Camofox server, because the server
+only reads files from its own `CAMOFOX_UPLOADS_DIR`:
+
+```bash
+docker run -d -p 9377:9377 \
+  -v ~/camofox/uploads:/data/uploads:ro -e CAMOFOX_UPLOADS_DIR=/data/uploads \
+  ghcr.io/jo-inc/camofox-browser
+```
+
+```yaml
+# config.yaml
+browser:
+  camofox:
+    uploads_dir: ~/camofox/uploads      # the folder as Hermes sees it
+    server_uploads_dir: /data/uploads   # the same folder as the server sees it (Docker); omit when identical
+```
+
+`browser_upload_file` is offered only once `uploads_dir` is set.
+
+## What it reads and writes
+
+- **Network:** only the Camofox server at `CAMOFOX_URL`, through the camofox plugin's own client
+  (same API key, same transport rules). Nothing else.
+- **Upload sources:** only files under a Hermes cache folder (`cache/documents`, `cache/images`, ...) or
+  under `uploads_dir`. Any other path is refused after `realpath`, symlinks included, so a page cannot talk
+  the agent into uploading `.env` or `~/.ssh`. With the Docker terminal backend, `/root/.hermes/cache/...`
+  paths are mapped back to the host.
+- **Writes:** a copy of each uploaded cache file in `uploads_dir/hermes-upload-<id>/`, removed after
+  24 hours (the page may read the file only when the form is sent); downloads in `cache/documents`, never
+  overwriting an existing file, with unsafe characters in the server-given filename replaced.
+- **Coupling:** the tools run on the camofox plugin's tab session through its internal helpers (tested
+  with camofox 1.2.1). If the camofox plugin is missing or inactive, the tools report it and do nothing. If
+  a future camofox release registers tools with the same names, this plugin stands down.
+
+## Tests
+
+```bash
+python tests/test_camofox_files.py   # with hermes-agent on sys.path, or: pytest tests
+```
+
+## License
+
+MIT
