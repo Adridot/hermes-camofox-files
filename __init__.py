@@ -1,8 +1,10 @@
-"""File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0).
+"""File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), and its
+windows: popups followed, browser_tabs to list, switch, open and close.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
 
+import json
 import os
 import re
 import shutil
@@ -202,10 +204,128 @@ def handle_get_downloads(args, **kwargs):
     return browser._with_tab(kwargs.get("task_id"), body, read_only=not current_pdf)
 
 
+BROWSER_TABS = {
+    "name": "browser_tabs",
+    "description": "Windows and tabs of your browser session. A popup or a link that opens a new window (customer-service chat, message, sign-in) is followed automatically: the tool result then carries 'new_window'. action=list shows every open window; switch goes back to one (it also comes to the front on the user's screen); open loads a URL in a second tab WITHOUT leaving the current page, so a live chat or a half-filled form stays open while you check something else; close closes one you no longer need.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "switch", "open", "close"], "description": "Default list."},
+            "tab_id": {"type": "string", "description": "For switch and close: a tab_id from action=list."},
+            "url": {"type": "string", "description": "For open: the URL to load in the new tab."},
+        },
+        "required": [],
+    },
+}
+
+
+def _session_tabs(client, session) -> list:
+    """This session's windows. The server registers a popup under its opener's session key."""
+    tabs = client.get("/tabs", params=client.user_params(session)).get("tabs", [])
+    return [t for t in tabs if isinstance(t, dict) and t.get("tabId") and t.get("listItemId") == session.get("session_key")]
+
+
+def _follow_new_window(client, session):
+    """A window this session has not seen yet becomes the current tab, as a browser brings it to the
+    front; ``None`` when there is none. The first look of a session only records the known windows."""
+    try:
+        tabs = _session_tabs(client, session)
+    except Exception:
+        return None
+    known, session["known_tabs"] = session.get("known_tabs"), {t["tabId"] for t in tabs}
+    new = [t for t in tabs if known is not None and t["tabId"] not in known and t["tabId"] != session["tab_id"]]
+    if not new:
+        return None
+    tab, previous = new[-1], session["tab_id"]
+    session["tab_id"] = tab["tabId"]
+    return {"tab_id": tab["tabId"], "url": tab.get("url", ""), "title": tab.get("title", ""),
+            "previous_tab_id": previous,
+            "note": "A new window opened and is now the current tab. Call browser_snapshot before clicking; "
+                    "browser_tabs action=switch with previous_tab_id goes back."}
+
+
+def _install_window_follow(browser) -> None:
+    """Wrap the camofox plugin's ``_run_on_tab`` (every tab action and JS evaluation goes through it) so
+    each call first and last looks for a new window. Done once."""
+    original = getattr(browser, "_run_on_tab", None)
+    if original is None or getattr(original, "follows_windows", False):
+        return
+
+    def run_on_tab(session, body, *, read_only=False):
+        opened = _follow_new_window(browser.client, session)  # since the last call: late popup, or opened by hand
+        out = original(session, body, read_only=read_only)
+        opened = _follow_new_window(browser.client, session) or opened  # opened by this very action
+        if not opened:
+            return out
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return out
+        if not isinstance(payload, dict):
+            return out
+        payload["new_window"] = opened
+        return browser._dumps(payload, default=str)
+
+    run_on_tab.follows_windows = True
+    browser._run_on_tab = run_on_tab
+
+
+def check_tabs_available() -> bool:
+    browser = _camofox()
+    if not (browser and browser.check_camofox_configured()):
+        return False
+    _install_window_follow(browser)  # checked when the tool list is built, once camofox has loaded
+    return True
+
+
+def handle_tabs(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    client, action = browser.client, str(args.get("action") or "list")
+    tab_id, url = str(args.get("tab_id") or ""), str(args.get("url") or "")
+    try:
+        session = client.get_session(kwargs.get("task_id"))
+        if action == "open":
+            url, refusal = browser.policy.navigation_policy_error(url)
+            if refusal is not None:
+                return browser._dumps(refusal)
+            data = client.create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
+            session["tab_id"] = data.get("tabId")
+            session["known_tabs"] = {t["tabId"] for t in _session_tabs(client, session)}
+            return browser._dumps({"success": True, "tab_id": session["tab_id"], "url": data.get("url") or url,
+                                   "note": "The new tab is current; the other windows stay open."})
+        tabs = _session_tabs(client, session)
+        session["known_tabs"] = {t["tabId"] for t in tabs}
+        listing = [{"tab_id": t["tabId"], "url": t.get("url", ""), "title": t.get("title", ""),
+                    "current": t["tabId"] == session["tab_id"]} for t in tabs]
+        if action == "list":
+            return browser._dumps({"success": True, "tabs": listing})
+        if action not in ("switch", "close"):
+            return browser._fail(f"Unknown action {action!r}: list, switch, open or close.")
+        if tab_id not in session["known_tabs"]:
+            return browser._fail(f"Unknown tab_id {tab_id!r}: call browser_tabs action=list.")
+        if action == "switch":
+            session["tab_id"] = tab_id
+            try:
+                client.post(client.tab_path(session, "activate"), {"userId": session["user_id"]})
+            except Exception:
+                pass  # only brings it to the front on the user's screen; the switch itself is done
+            tab = next(t for t in listing if t["tab_id"] == tab_id)
+            return browser._dumps({"success": True, "tab_id": tab_id, "url": tab["url"], "title": tab["title"]})
+        client.delete(f"/tabs/{tab_id}", client.user_params(session))
+        if session["tab_id"] == tab_id:
+            client.resync_tab(session)
+        return browser._dumps({"success": True, "closed": tab_id, "current_tab_id": session["tab_id"]})
+    except Exception as e:
+        return browser._fail(str(e))
+
+
 def register(ctx):
     tools = (
         (BROWSER_UPLOAD_FILE, handle_upload_file, check_upload_available, "📎"),
         (BROWSER_GET_DOWNLOADS, handle_get_downloads, check_downloads_available, "📥"),
+        (BROWSER_TABS, handle_tabs, check_tabs_available, "🗂️"),
     )
     for schema, handler, check, emoji in tools:
         if registry.get_entry(schema["name"]) is None:

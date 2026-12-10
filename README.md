@@ -10,7 +10,15 @@ browser plugin of Hermes Agent. It adds two tools to the `camofox` toolset:
   Each download is returned once per session. `current_pdf: true` first captures the PDF the tab displays
   in the viewer, the common case of an invoice link that opens instead of downloading.
 
-They use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
+- **`browser_tabs(action, tab_id?, url?)`** handles the windows of the session. camofox-browser registers
+  every popup (`window.open`, `target=_blank`, one opened by hand over VNC) under the opener's session, but
+  the official plugin only drives the tab it opened. With this plugin, each `browser_*` call first and last
+  looks for a window it has not seen: it becomes the current tab and the result carries `new_window`
+  (its URL and the `previous_tab_id`). `list` shows the session's windows, `switch` goes back to one and
+  brings it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat
+  stays open), `close` closes one.
+
+The file tools use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
 `/tabs/<id>/fetch-current-resource` (camofox-browser 1.19.0 or later), on the same tab and session as the
 other `browser_*` tools. They were proposed for the official plugin
 ([hermes-official-plugins#665](https://github.com/NousResearch/hermes-official-plugins/pull/665)) and kept

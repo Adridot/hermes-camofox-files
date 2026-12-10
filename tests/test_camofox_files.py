@@ -145,6 +145,102 @@ def test_current_pdf_is_captured_first():
     assert (documents / "document.pdf").read_bytes() == b"%PDF-inline"
 
 
+class FakeTabsClient:
+    """GET /tabs, POST /tabs, activate and DELETE /tabs/<id>, for one session."""
+
+    def __init__(self):
+        self.session = {"tab_id": "opener", "user_id": "u1", "session_key": "task_a"}
+        self.tabs = [{"tabId": "opener", "listItemId": "task_a", "url": "https://shop/contact", "title": "Contact"},
+                     {"tabId": "other", "listItemId": "task_b", "url": "https://x", "title": "Other session"}]
+        self.calls = []
+
+    def get_session(self, task_id):
+        return self.session
+
+    def user_params(self, session):
+        return {"userId": session["user_id"]}
+
+    def tab_path(self, session, suffix):
+        return f"/tabs/{session['tab_id']}/{suffix}"
+
+    def get(self, path, params=None):
+        return {"tabs": list(self.tabs)}
+
+    def post(self, path, body):
+        self.calls.append(("POST", path))
+        return {"ok": True}
+
+    def create_tab(self, body):
+        self.tabs.append({"tabId": "second", "listItemId": body["listItemId"], "url": body["url"], "title": ""})
+        return {"tabId": "second", "url": body["url"]}
+
+    def delete(self, path, body=None):
+        self.calls.append(("DELETE", path))
+        self.tabs = [t for t in self.tabs if t["tabId"] != path.rsplit("/", 1)[-1]]
+        return {"ok": True}
+
+    def resync_tab(self, session):
+        mine = [t for t in self.tabs if t["listItemId"] == session["session_key"]]
+        session["tab_id"] = mine[-1]["tabId"] if mine else None
+
+
+def _windows():
+    client, seen = FakeTabsClient(), []
+
+    def run_on_tab(session, body, read_only=False):
+        return body(session)
+
+    browser = SimpleNamespace(
+        client=client, _run_on_tab=run_on_tab, check_camofox_configured=lambda: True,
+        policy=SimpleNamespace(navigation_policy_error=lambda url: (url, None)),
+        _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
+    plugin = _load()
+    plugin._camofox = lambda: browser
+    assert plugin.check_tabs_available() and plugin.check_tabs_available()  # wraps only once
+
+    def action(side_effect=lambda: None):
+        def body(session):
+            side_effect()
+            seen.append(session["tab_id"])
+            return json.dumps({"success": True})
+        return json.loads(browser._run_on_tab(client.session, body))
+    return plugin, client, action, seen
+
+
+def test_popup_opened_by_hand_is_followed_and_reported():
+    plugin, client, action, seen = _windows()
+    assert "new_window" not in action()  # first look only records the known windows
+    client.tabs.append({"tabId": "chat", "listItemId": "task_a", "url": "https://shop/message-us", "title": "Chat"})
+    result = action()  # e.g. the chat the user opened on the screen while the agent waited
+    assert result["new_window"]["url"] == "https://shop/message-us"
+    assert result["new_window"]["previous_tab_id"] == "opener"
+    assert seen[-1] == "chat" and client.session["tab_id"] == "chat"
+    assert "new_window" not in action()
+
+
+def test_popup_opened_by_the_action_itself():
+    plugin, client, action, seen = _windows()
+    action()
+    pop = {"tabId": "pop", "listItemId": "task_a", "url": "about:blank", "title": ""}
+    result = action(lambda: client.tabs.append(pop))
+    assert result["new_window"]["tab_id"] == "pop" and client.session["tab_id"] == "pop"
+    assert seen[-1] == "opener"  # the click itself ran on the opener
+
+
+def test_tabs_list_switch_open_close():
+    plugin, client, action, _ = _windows()
+    listing = json.loads(plugin.handle_tabs({}))["tabs"]
+    assert [t["tab_id"] for t in listing] == ["opener"]  # other sessions' tabs are not shown
+    opened = json.loads(plugin.handle_tabs({"action": "open", "url": "https://shop/orders"}))
+    assert opened["tab_id"] == "second" and client.session["tab_id"] == "second"
+    assert "new_window" not in action()  # its own new tab is not reported as a new window
+    assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "opener"}))["success"] is True
+    assert client.session["tab_id"] == "opener" and ("POST", "/tabs/opener/activate") in client.calls
+    assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "other"}))["success"] is False
+    closed = json.loads(plugin.handle_tabs({"action": "close", "tab_id": "opener"}))
+    assert closed["current_tab_id"] == "second"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
