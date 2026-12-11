@@ -175,12 +175,10 @@ def _collect_downloads(browser, session) -> dict:
         if item.get("failure") or item.get("state") == "failed":
             seen.add(download_id)
             entry = {"filename": filename, "error": str(item.get("failure") or "failed")}
-            if str(item.get("url", "")).startswith("blob:"):
-                # camofox-browser 1.19 reads blob: downloads with page.evaluate, which Camoufox's isolated
-                # world refuses ("Permission denied to access property constructor"), e.g. Air France 09/12/2026.
-                entry["hint"] = ("The site built this file inside the page and Camofox cannot read it back. Do not "
-                                 "retry with JavaScript. Look for a direct link or an e-mail copy, or hand over "
-                                 "with demande_ecran so the user downloads it.")
+            # blob: downloads (file built by the page) need the local camofox-browser fix of 11/12/2026, which saves
+            # them like any download; without it they fail with "Permission denied to access property constructor".
+            entry["hint"] = ("Do not retry with JavaScript or a screenshot. Click the download link again once; if it still "
+                             "fails, look for a direct link or an e-mail copy of the file, then tell the user what failed.")
             failed.append(entry)
         elif item.get("state") == "completed":
             resp = client.get_raw(client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),

@@ -131,7 +131,7 @@ def test_downloads_saved_once_without_overwrite():
     names = [f["filename"] for f in result["files"]]
     assert names[0].startswith("facture-") and (documents / "facture.pdf").read_bytes() == b"old"
     assert all(os.path.dirname(f["path"]) == str(documents) for f in result["files"])
-    assert result["in_progress"] == ["big.zip"] and result["failed"] == [{"filename": "bad.pdf", "error": "canceled"}]
+    assert result["in_progress"] == ["big.zip"] and [(f["filename"], f["error"]) for f in result["failed"]] == [("bad.pdf", "canceled")]
     again = json.loads(plugin.handle_get_downloads({}))
     assert again["files"] == [] and again["in_progress"] == ["big.zip"]
 
@@ -247,7 +247,7 @@ def test_click_saves_its_download():
     result = action(click)
     assert result["downloads"]["files"][0]["filename"] == "facture.pdf"
     assert (home / "cache" / "documents" / "facture.pdf").read_bytes() == b"%PDF"
-    assert "demande_ecran" in result["downloads"]["failed"][0]["hint"]
+    assert "JavaScript" in result["downloads"]["failed"][0]["hint"]
     assert "downloads" not in action()  # each download reported once
     client.downloads.append({"id": "d3", "filename": "x.pdf", "state": "completed"})
     assert "downloads" not in action(read_only=True)  # a snapshot does not collect
