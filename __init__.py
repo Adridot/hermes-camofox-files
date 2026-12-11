@@ -41,7 +41,7 @@ BROWSER_UPLOAD_FILE = {
 
 BROWSER_GET_DOWNLOADS = {
     "name": "browser_get_downloads",
-    "description": "Save the files the current tab downloaded (after browser_click on a download link or button) into the Hermes document cache and return their paths, which you can read or share with the user by including MEDIA:<path> in your response. Each download is returned once. Set 'current_pdf' when a PDF is displayed in the tab instead of being downloaded. Requires browser_navigate first.",
+    "description": "A download started by browser_click is saved by the click itself (its result carries 'downloads'). Call this for a download still in progress, or with current_pdf for a PDF the tab displays. Saves the files the current tab downloaded into the Hermes document cache and return their paths, which you can read or share with the user by including MEDIA:<path> in your response. Each download is returned once. Set 'current_pdf' when a PDF is displayed in the tab instead of being downloaded. Requires browser_navigate first.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -161,6 +161,45 @@ def handle_upload_file(args, **kwargs):
     return browser._with_tab(kwargs.get("task_id"), upload)
 
 
+def _collect_downloads(browser, session) -> dict:
+    """Save this tab's new completed downloads (each once: the server keeps one 15 min) and report the rest."""
+    client = browser.client
+    listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
+    seen = session.setdefault("saved_downloads", set())
+    files, pending, failed = [], [], []
+    for item in listed.get("downloads") or []:
+        download_id = str(item.get("id") or "")
+        if not download_id or download_id in seen:
+            continue
+        filename = item.get("filename") or item.get("suggestedFilename") or ""
+        if item.get("failure") or item.get("state") == "failed":
+            seen.add(download_id)
+            entry = {"filename": filename, "error": str(item.get("failure") or "failed")}
+            if str(item.get("url", "")).startswith("blob:"):
+                # camofox-browser 1.19 reads blob: downloads with page.evaluate, which Camoufox's isolated
+                # world refuses ("Permission denied to access property constructor"), e.g. Air France 09/12/2026.
+                entry["hint"] = ("The site built this file inside the page and Camofox cannot read it back. Do not "
+                                 "retry with JavaScript. Look for a direct link or an e-mail copy, or hand over "
+                                 "with demande_ecran so the user downloads it.")
+            failed.append(entry)
+        elif item.get("state") == "completed":
+            resp = client.get_raw(client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
+                                  params=client.user_params(session))
+            saved = _save_download(filename, resp.content)
+            seen.add(download_id)
+            files.append({"path": saved, "filename": os.path.basename(saved), "bytes": len(resp.content),
+                          "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
+        else:
+            pending.append(filename)
+    result = {"success": True, "files": browser.policy.redact_output(files)}
+    if pending:
+        result["in_progress"] = pending
+        result["note"] = "Some downloads are still running: call browser_get_downloads again shortly."
+    if failed:
+        result["failed"] = failed
+    return result
+
+
 def handle_get_downloads(args, **kwargs):
     browser = _camofox()
     if browser is None:
@@ -170,33 +209,8 @@ def handle_get_downloads(args, **kwargs):
     def body(session):
         if current_pdf:
             client.post(client.tab_path(session, "fetch-current-resource"), {"userId": session["user_id"]})
-        listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
-        seen = session.setdefault("saved_downloads", set())  # the server keeps a download 15 min
-        files, pending, failed = [], [], []
-        for item in listed.get("downloads") or []:
-            download_id = str(item.get("id") or "")
-            if not download_id or download_id in seen:
-                continue
-            filename = item.get("filename") or item.get("suggestedFilename") or ""
-            if item.get("failure") or item.get("state") == "failed":
-                seen.add(download_id)
-                failed.append({"filename": filename, "error": str(item.get("failure") or "failed")})
-            elif item.get("state") == "completed":
-                resp = client.get_raw(client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
-                                      params=client.user_params(session))
-                saved = _save_download(filename, resp.content)
-                seen.add(download_id)
-                files.append({"path": saved, "filename": os.path.basename(saved), "bytes": len(resp.content),
-                              "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
-            else:
-                pending.append(filename)
-        result = {"success": True, "files": browser.policy.redact_output(files)}
-        if pending:
-            result["in_progress"] = pending
-            result["note"] = "Some downloads are still running: call browser_get_downloads again shortly."
-        if failed:
-            result["failed"] = failed
-        if not (files or pending or failed):
+        result = _collect_downloads(browser, session)
+        if not (result["files"] or result.get("in_progress") or result.get("failed")):
             result["note"] = ("No new download on this tab. Click the download link or button first, or pass "
                               "current_pdf=true when the PDF is displayed in the tab.")
         return browser._dumps(result)
@@ -246,7 +260,8 @@ def _follow_new_window(client, session):
 
 def _install_window_follow(browser) -> None:
     """Wrap the camofox plugin's ``_run_on_tab`` (every tab action and JS evaluation goes through it) so
-    each call first and last looks for a new window. Done once."""
+    each call first and last looks for a new window, and an action that started a download returns the
+    saved file under 'downloads'. Done once."""
     original = getattr(browser, "_run_on_tab", None)
     if original is None or getattr(original, "follows_windows", False):
         return
@@ -255,7 +270,15 @@ def _install_window_follow(browser) -> None:
         opened = _follow_new_window(browser.client, session)  # since the last call: late popup, or opened by hand
         out = original(session, body, read_only=read_only)
         opened = _follow_new_window(browser.client, session) or opened  # opened by this very action
-        if not opened:
+        downloads = None
+        if not read_only:  # a click may have started a download: save it now, no second tool to think of
+            try:
+                downloads = _collect_downloads(browser, session)
+            except Exception:
+                downloads = None
+            if downloads and not (downloads["files"] or downloads.get("in_progress") or downloads.get("failed")):
+                downloads = None
+        if not (opened or downloads):
             return out
         try:
             payload = json.loads(out)
@@ -263,7 +286,10 @@ def _install_window_follow(browser) -> None:
             return out
         if not isinstance(payload, dict):
             return out
-        payload["new_window"] = opened
+        if opened:
+            payload["new_window"] = opened
+        if downloads:
+            payload["downloads"] = downloads
         return browser._dumps(payload, default=str)
 
     run_on_tab.follows_windows = True

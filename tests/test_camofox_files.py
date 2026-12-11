@@ -152,7 +152,7 @@ class FakeTabsClient:
         self.session = {"tab_id": "opener", "user_id": "u1", "session_key": "task_a"}
         self.tabs = [{"tabId": "opener", "listItemId": "task_a", "url": "https://shop/contact", "title": "Contact"},
                      {"tabId": "other", "listItemId": "task_b", "url": "https://x", "title": "Other session"}]
-        self.calls = []
+        self.calls, self.downloads, self.bodies = [], [], {}
 
     def get_session(self, task_id):
         return self.session
@@ -164,7 +164,12 @@ class FakeTabsClient:
         return f"/tabs/{session['tab_id']}/{suffix}"
 
     def get(self, path, params=None):
+        if path.endswith("/downloads"):
+            return {"downloads": list(self.downloads)}
         return {"tabs": list(self.tabs)}
+
+    def get_raw(self, path, params=None):
+        return SimpleNamespace(content=self.bodies[path.split("/")[-2]])
 
     def post(self, path, body):
         self.calls.append(("POST", path))
@@ -192,18 +197,18 @@ def _windows():
 
     browser = SimpleNamespace(
         client=client, _run_on_tab=run_on_tab, check_camofox_configured=lambda: True,
-        policy=SimpleNamespace(navigation_policy_error=lambda url: (url, None)),
+        policy=SimpleNamespace(navigation_policy_error=lambda url: (url, None), redact_output=lambda v: v),
         _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
     plugin = _load()
     plugin._camofox = lambda: browser
     assert plugin.check_tabs_available() and plugin.check_tabs_available()  # wraps only once
 
-    def action(side_effect=lambda: None):
+    def action(side_effect=lambda: None, read_only=False):
         def body(session):
             side_effect()
             seen.append(session["tab_id"])
             return json.dumps({"success": True})
-        return json.loads(browser._run_on_tab(client.session, body))
+        return json.loads(browser._run_on_tab(client.session, body, read_only=read_only))
     return plugin, client, action, seen
 
 
@@ -225,6 +230,27 @@ def test_popup_opened_by_the_action_itself():
     result = action(lambda: client.tabs.append(pop))
     assert result["new_window"]["tab_id"] == "pop" and client.session["tab_id"] == "pop"
     assert seen[-1] == "opener"  # the click itself ran on the opener
+
+
+def test_click_saves_its_download():
+    plugin, client, action, _ = _windows()
+    home = pathlib.Path(tempfile.mkdtemp())
+    os.environ["HERMES_HOME"] = str(home)
+    os.environ.pop("TERMINAL_ENV", None)
+    assert "downloads" not in action()
+    client.bodies["d1"] = b"%PDF"
+
+    def click():
+        client.downloads.append({"id": "d1", "filename": "facture.pdf", "state": "completed"})
+        client.downloads.append({"id": "d2", "filename": "carte.pdf", "state": "failed",
+                                 "failure": "Permission denied", "url": "blob:https://af/x"})
+    result = action(click)
+    assert result["downloads"]["files"][0]["filename"] == "facture.pdf"
+    assert (home / "cache" / "documents" / "facture.pdf").read_bytes() == b"%PDF"
+    assert "demande_ecran" in result["downloads"]["failed"][0]["hint"]
+    assert "downloads" not in action()  # each download reported once
+    client.downloads.append({"id": "d3", "filename": "x.pdf", "state": "completed"})
+    assert "downloads" not in action(read_only=True)  # a snapshot does not collect
 
 
 def test_tabs_list_switch_open_close():
