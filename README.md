@@ -1,7 +1,7 @@
 # camofox-files
 
 File upload and download for the [Camofox](https://github.com/NousResearch/hermes-official-plugins/tree/main/camofox)
-browser plugin of Hermes Agent. It adds two tools to the `camofox` toolset:
+browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these tools to the `camofox` toolset:
 
 - **`browser_upload_file(path, ref?)`** attaches a file to the file input of the current page, or to the
   picker the element `ref` opens. Submit the form with `browser_click` as usual.
@@ -17,6 +17,22 @@ browser plugin of Hermes Agent. It adds two tools to the `camofox` toolset:
   (its URL and the `previous_tab_id`). `list` shows the session's windows, `switch` goes back to one and
   brings it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat
   stays open), `close` closes one.
+
+Reading tools, for routes of camofox-browser the official plugin does not call. Each answers with far fewer
+tokens than a full `browser_snapshot`:
+
+- **`browser_links(contains?, offset?, limit?)`**: the page's links (text and URL), filtered and paginated.
+- **`browser_actionables(limit?)`**: only what can be clicked or filled, with refs (`/tabs/<id>/actionables`).
+- **`browser_table_rows(table_id?, offset?)`**: without `table_id`, the page's data tables (headers, row count,
+  first rows); with it, clean rows page by page (`/tabs/<id>/tables/<id>/rows`).
+- **`browser_extract(fields)`**: `{"name": "ref"}` → the text of those elements as one JSON object
+  (`/tabs/<id>/extract`).
+- **`browser_wait(timeout_s?, dismiss_consent?)`**: waits for the page to settle, optionally closes the cookie
+  banner, then returns a snapshot (`/tabs/<id>/wait`).
+- **`browser_search(site, query)`**: opens a site's search results (Google, YouTube, Reddit JSON, Wikipedia,
+  Amazon...), the server's search macros with Wikipedia and Amazon in French.
+- **`browser_youtube_transcript(url, language?)`**: a video's captions as timestamped text, through the
+  server's YouTube plugin (yt-dlp). Tries the language asked, then English.
 
 The file tools use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
 `/tabs/<id>/fetch-current-resource` (camofox-browser 1.19.0 or later), on the same tab and session as the

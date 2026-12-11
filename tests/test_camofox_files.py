@@ -267,6 +267,101 @@ def test_tabs_list_switch_open_close():
     assert closed["current_tab_id"] == "second"
 
 
+def _reads(answers):
+    """The plugin over a client that answers GET/POST by path suffix from ``answers``."""
+    calls = []
+
+    def answer(method, path, payload):
+        calls.append((method, path, payload))
+        value = next(v for k, v in answers.items() if path.endswith(k))
+        return value(payload) if callable(value) else value
+
+    session = {"tab_id": "t1", "user_id": "u1"}
+    client = SimpleNamespace(
+        tab_path=lambda s, suffix: f"/tabs/{s['tab_id']}/{suffix}", user_params=lambda s: {"userId": s["user_id"]},
+        get=lambda path, params=None: answer("GET", path, params),
+        post=lambda path, body, timeout=None: answer("POST", path, body))
+    browser = SimpleNamespace(
+        client=client, policy=SimpleNamespace(redact_output=lambda v: v, redact_text=lambda v: v,
+                                              truncate_snapshot=lambda v, max_chars=None: v[:max_chars]),
+        _with_tab=lambda task_id, body, read_only=False: body(session), _dumps=json.dumps,
+        _fail=lambda m: json.dumps({"success": False, "error": m}),
+        _snapshot_data=lambda s: answer("GET", "/snapshot", None), _fetch_snapshot=lambda s: ("- page", 1),
+        browser_navigate=lambda url, task_id=None: json.dumps({"success": True, "url": url}))
+    plugin = _load()
+    plugin._camofox = lambda: browser
+    return plugin, calls
+
+
+def test_links_filter_and_paging():
+    links = [{"text": f"Lien {i}", "url": f"https://x/{'facture' if i % 2 else 'page'}/{i}"} for i in range(10)]
+    plugin, calls = _reads({"/links": lambda p: {"links": links[p["offset"]:p["offset"] + p["limit"]],
+                                                 "pagination": {"total": len(links)}}})
+    page = json.loads(plugin.handle_links({"limit": 4, "offset": 2}))
+    assert [l["text"] for l in page["links"]] == ["Lien 2", "Lien 3", "Lien 4", "Lien 5"] and page["next_offset"] == 6
+    found = json.loads(plugin.handle_links({"contains": "FACTURE", "limit": 2}))
+    assert found["total"] == 5 and [l["text"] for l in found["links"]] == ["Lien 1", "Lien 3"]
+    assert found["next_offset"] == 2
+    assert "next_offset" not in json.loads(plugin.handle_links({"contains": "facture", "offset": 4}))
+
+
+def test_tables_listing_then_rows():
+    snapshot = {"structure": {"tables": [{"tableId": "pop", "headers": ["Pays", "Habitants"], "rowCount": 120,
+                                          "rows": [["Inde", "1"], ["Chine", "2"], ["USA", "3"], ["X", "4"]]}]}}
+    plugin, calls = _reads({"/snapshot": snapshot, "/rows": lambda p: {
+        "fields": ["Pays", "Habitants"], "totalRows": 120, "offset": p["offset"], "rows": [["a", "b"]] * 50}})
+    listing = json.loads(plugin.handle_table_rows({}))["tables"][0]
+    assert listing["table_id"] == "pop" and listing["rows"] == 120 and len(listing["first_rows"]) == 3
+    rows = json.loads(plugin.handle_table_rows({"table_id": "pop", "offset": 50}))
+    assert rows["next_offset"] == 100 and calls[-1][1] == "/tabs/t1/tables/pop/rows"
+    assert "next_offset" not in json.loads(plugin.handle_table_rows({"table_id": "pop", "offset": 100}))
+
+
+def test_extract_builds_schema_from_refs():
+    plugin, calls = _reads({"/snapshot": {}, "/extract": {"ok": True, "data": {"prix": "12 €"}}})
+    assert json.loads(plugin.handle_extract({"fields": {"prix": "@e12"}}))["data"] == {"prix": "12 €"}
+    schema = calls[-1][2]["schema"]
+    assert schema["properties"]["prix"]["x-ref"] == "e12" and calls[0][1] == "/snapshot"  # refs refreshed first
+    assert json.loads(plugin.handle_extract({"fields": {}}))["success"] is False
+
+
+def test_actionables_keep_only_useful_keys():
+    plugin, _ = _reads({"/actionables": {"url": "u", "actionables": [
+        {"ref": "e1", "label": "OK", "role": "button", "href": "", "disabled": False, "visible": True},
+        {"ref": "e2", "label": "caché", "role": "link", "visible": False}],
+        "inputs": [{"ref": "e3", "label": "Nom", "inputType": "text", "state": {"visible": True, "readOnly": False}}]}})
+    out = json.loads(plugin.handle_actionables({}))
+    assert out["actionables"] == [{"ref": "e1", "role": "button", "label": "OK"}]
+    assert out["inputs"] == [{"ref": "e3", "label": "Nom", "type": "text"}]
+
+
+def test_wait_then_snapshot():
+    plugin, calls = _reads({"/wait": {"ok": True, "ready": True}})
+    out = json.loads(plugin.handle_wait({"timeout_s": 500, "dismiss_consent": True}))
+    assert out["ready"] and out["snapshot"] == "- page"
+    assert calls[0][2] == {"userId": "u1", "timeout": 60000, "dismissConsent": True}
+
+
+def test_search_builds_site_url():
+    plugin, _ = _reads({})
+    out = json.loads(plugin.handle_search({"site": "amazon", "query": "pile AA & AAA"}))
+    assert out["url"] == "https://www.amazon.fr/s?k=pile%20AA%20%26%20AAA"
+    assert json.loads(plugin.handle_search({"site": "ebay", "query": "x"}))["success"] is False
+
+
+def test_transcript_prefers_ytdlp_over_page_fallback():
+    answers = {"fr": {"status": "ok", "transcript": "Also hier", "video_title": "", "language": "fr"},
+               "en": {"status": "ok", "transcript": "All right", "video_title": "Zoo", "language": "en"}}
+    plugin, _ = _reads({"/youtube/transcript": lambda b: answers[b["languages"][0]]})
+    out = json.loads(plugin.handle_youtube_transcript({"url": "https://youtu.be/jNQXAC9IVRw"}))
+    assert out["transcript"] == "All right" and out["language"] == "en"
+    answers["en"] = {"status": "error", "message": "none"}
+    out = json.loads(plugin.handle_youtube_transcript({"url": "https://youtu.be/jNQXAC9IVRw"}))
+    assert out["transcript"] == "Also hier" and out["language"] == "unknown" and "note" in out
+    answers["fr"] = answers["en"]
+    assert json.loads(plugin.handle_youtube_transcript({"url": "https://youtu.be/x"}))["success"] is False
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

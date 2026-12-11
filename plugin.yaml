@@ -1,7 +1,7 @@
 name: camofox-files
 label: Camofox files
 kind: standalone
-version: 0.1.0
+version: 0.2.0
 author: Adrien Didot
 homepage: https://github.com/Adridot/hermes-camofox-files
 requires_hermes: ">=0.23.6"
@@ -12,8 +12,17 @@ description: >
   the Hermes cache to a form on the current Camofox tab, browser_get_downloads saves what the tab
   downloaded (or the PDF it displays) into cache/documents. Popups and new windows (a chat, a message,
   a sign-in) become the current tab, and browser_tabs lists, switches, opens and closes windows.
+  Cheaper reads than a full snapshot: browser_links, browser_actionables, browser_table_rows,
+  browser_extract, browser_wait, browser_search (site searches) and browser_youtube_transcript.
   Needs the official camofox plugin.
 provides_tools:
   - browser_upload_file
   - browser_get_downloads
   - browser_tabs
+  - browser_links
+  - browser_actionables
+  - browser_table_rows
+  - browser_extract
+  - browser_wait
+  - browser_search
+  - browser_youtube_transcript

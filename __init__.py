@@ -1,5 +1,6 @@
-"""File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), and its
-windows: popups followed, browser_tabs to list, switch, open and close.
+"""File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
+windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
+links, actionables, tables, extraction, waiting, site searches and YouTube captions.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
@@ -345,11 +346,298 @@ def handle_tabs(args, **kwargs):
         return browser._fail(str(e))
 
 
+# ---- Reading tools: cheaper than a full snapshot (camofox-browser routes the official plugin leaves out) ----
+
+BROWSER_LINKS = {
+    "name": "browser_links",
+    "description": "List the links of the current page (text and URL) without the full snapshot: far fewer tokens when you only need to know where to go next. 'contains' keeps the links whose text or URL contains that text (case ignored). Paginated: pass the returned next_offset to see more. Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "contains": {"type": "string", "description": "Optional filter on link text or URL (e.g. 'pdf', 'contact', '2026')."},
+            "offset": {"type": "integer", "description": "Default 0."},
+            "limit": {"type": "integer", "description": "Default 50, at most 200."},
+        },
+        "required": [],
+    },
+}
+
+BROWSER_ACTIONABLES = {
+    "name": "browser_actionables",
+    "description": "List only what can be clicked or filled on the current page (links, buttons, menus, text inputs), each with its ref for browser_click / browser_type. Lighter than browser_snapshot when you just need to pick the next action; use browser_snapshot to read the page text. Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {"limit": {"type": "integer", "description": "Default 40, at most 200."}},
+        "required": [],
+    },
+}
+
+BROWSER_TABLE_ROWS = {
+    "name": "browser_table_rows",
+    "description": "Read a data table of the current page as clean rows aligned with its headers (merged cells expanded), page by page. Without table_id: lists the page's tables (table_id, headers, row count, first rows). With table_id: returns rows from 'offset'; pass next_offset for the following ones. Much cheaper and more reliable than reading a table from the snapshot. Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "table_id": {"type": "string", "description": "A table_id from the listing (call without it first)."},
+            "offset": {"type": "integer", "description": "Row to start from. Default 0."},
+        },
+        "required": [],
+    },
+}
+
+BROWSER_EXTRACT = {
+    "name": "browser_extract",
+    "description": "Read the text of several elements of the current page at once, as a small JSON object: give each value a name and the ref it sits in (refs from the latest browser_snapshot or browser_actionables). Useful to collect the same fields (price, date, status...) on several pages without re-reading each snapshot.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "fields": {
+                "type": "object",
+                "description": "Name -> ref, e.g. {\"price\": \"e12\", \"title\": \"e4\"}.",
+                "additionalProperties": {"type": "string"},
+            },
+        },
+        "required": ["fields"],
+    },
+}
+
+BROWSER_WAIT = {
+    "name": "browser_wait",
+    "description": "Wait until the current page has finished loading (network quiet), optionally closing the cookie/consent banner, then return a fresh snapshot. Use it once after an action that loads slowly, instead of calling browser_snapshot again and again.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "timeout_s": {"type": "integer", "description": "Maximum wait in seconds. Default 10, at most 60."},
+            "dismiss_consent": {"type": "boolean", "description": "Also accept/close a cookie consent banner. Default false."},
+        },
+        "required": [],
+    },
+}
+
+_SEARCH_URLS = {
+    "google": "https://www.google.com/search?q={}",
+    "youtube": "https://www.youtube.com/results?search_query={}",
+    "reddit": "https://www.reddit.com/search.json?q={}&limit=25",
+    "reddit_subreddit": "https://www.reddit.com/r/{}.json?limit=25",
+    "wikipedia": "https://fr.wikipedia.org/wiki/Special:Search?search={}",
+    "amazon": "https://www.amazon.fr/s?k={}",
+    "twitter": "https://twitter.com/search?q={}",
+    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={}",
+    "instagram": "https://www.instagram.com/explore/tags/{}",
+    "tiktok": "https://www.tiktok.com/search?q={}",
+    "spotify": "https://open.spotify.com/search/{}",
+    "twitch": "https://www.twitch.tv/search?term={}",
+    "yelp": "https://www.yelp.com/search?find_desc={}",
+    "netflix": "https://www.netflix.com/search?q={}",
+}  # ponytail: copy of camofox-browser lib/macros.js (Wikipedia and Amazon in French); check it on a server upgrade
+
+BROWSER_SEARCH = {
+    "name": "browser_search",
+    "description": "Search a site in the Camofox browser and return the results page (like browser_navigate). For an ordinary web search, prefer the web search tool, which is cheaper; use this for sites that block it or need the browser (Google results as a person sees them, YouTube, Reddit, Amazon, LinkedIn...). reddit and reddit_subreddit return Reddit's JSON (compact). For reddit_subreddit, 'query' is the subreddit name.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "site": {"type": "string", "enum": sorted(_SEARCH_URLS)},
+            "query": {"type": "string"},
+        },
+        "required": ["site", "query"],
+    },
+}
+
+BROWSER_YOUTUBE_TRANSCRIPT = {
+    "name": "browser_youtube_transcript",
+    "description": "Get the captions of a YouTube video as timestamped text, without opening the browser or downloading audio. Tries the requested language, then English. Use it to know what a video says before (or instead of) watching it.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "youtube.com/watch, youtu.be, shorts or embed URL."},
+            "language": {"type": "string", "description": "Caption language code. Default 'fr'."},
+        },
+        "required": ["url"],
+    },
+}
+
+
+def _int(value, default, low, high):
+    try:
+        return min(max(int(value), low), high)
+    except (TypeError, ValueError):
+        return default
+
+
+def handle_links(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    client, needle = browser.client, str(args.get("contains") or "").strip().lower()
+    offset, limit = _int(args.get("offset"), 0, 0, 10**6), _int(args.get("limit"), 50, 1, 200)
+
+    def body(session):
+        params = dict(client.user_params(session))
+        if needle:  # the server does not filter: take every link, keep the matching ones
+            params.update(offset=0, limit=5000)
+        else:
+            params.update(offset=offset, limit=limit)
+        data = client.get(client.tab_path(session, "links"), params=params)
+        links, page = data.get("links") or [], data.get("pagination") or {}
+        if needle:
+            links = [l for l in links if needle in f"{l.get('text', '')} {l.get('url', '')}".lower()]
+            total, links = len(links), links[offset:offset + limit]
+        else:
+            total = page.get("total", len(links))
+        result = {"success": True, "total": total, "offset": offset, "links": browser.policy.redact_output(links)}
+        if offset + len(links) < total:
+            result["next_offset"] = offset + len(links)
+        return browser._dumps(result)
+
+    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
+
+
+def handle_actionables(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    client, limit = browser.client, _int(args.get("limit"), 40, 1, 200)
+
+    def body(session):
+        data = client.get(client.tab_path(session, "actionables"), params={**client.user_params(session), "limit": limit})
+        items = [{k: v for k, v in (("ref", a.get("ref")), ("role", a.get("role")), ("label", a.get("label")),
+                                    ("href", a.get("href")), ("disabled", a.get("disabled") or None),
+                                    ("download", a.get("download") or None)) if v}
+                 for a in data.get("actionables") or [] if a.get("visible", True)]
+        result = {"success": True, "url": data.get("url", ""), "actionables": browser.policy.redact_output(items)}
+        inputs = [{k: v for k, v in (("ref", i.get("ref")), ("label", i.get("label")), ("type", i.get("inputType")),
+                                     ("read_only", (i.get("state") or {}).get("readOnly") or None)) if v}
+                  for i in data.get("inputs") or [] if (i.get("state") or {}).get("visible", True)]
+        if inputs:
+            result["inputs"] = browser.policy.redact_output(inputs)
+        return browser._dumps(result)
+
+    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
+
+
+def handle_table_rows(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    client, table_id = browser.client, str(args.get("table_id") or "").strip()
+    offset = _int(args.get("offset"), 0, 0, 10**6)
+
+    def body(session):
+        if not table_id:
+            tables = ((browser._snapshot_data(session).get("structure") or {}).get("tables")) or []
+            listing = [{"table_id": t.get("tableId"), "headers": t.get("headers") or t.get("columns") or [],
+                        "rows": t.get("rowCount"), "first_rows": (t.get("rows") or [])[:3]} for t in tables]
+            note = "Call again with a table_id to read its rows." if listing else "No data table on this page."
+            return browser._dumps({"success": True, "tables": browser.policy.redact_output(listing), "note": note})
+        data = client.get(client.tab_path(session, f"tables/{quote(table_id, safe='')}/rows"),
+                          params={**client.user_params(session), "offset": offset})
+        if data.get("error"):
+            return browser._fail(f"{data['error']} — call browser_table_rows without table_id to list the tables.")
+        rows = data.get("rows") or []
+        result = {"success": True, "table_id": table_id, "fields": data.get("fields") or [],
+                  "total_rows": data.get("totalRows"), "offset": data.get("offset", offset),
+                  "rows": browser.policy.redact_output(rows)}
+        if (data.get("totalRows") or 0) > result["offset"] + len(rows):
+            result["next_offset"] = result["offset"] + len(rows)
+        return browser._dumps(result)
+
+    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
+
+
+def handle_extract(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    fields = args.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        return browser._fail("'fields' must map names to refs, e.g. {\"price\": \"e12\"}.")
+    schema = {"type": "object",
+              "properties": {str(k): {"type": "string", "x-ref": str(v).lstrip("@")} for k, v in fields.items()}}
+
+    def body(session):
+        browser._snapshot_data(session)  # the server resolves refs against its latest snapshot
+        data = browser.client.post(browser.client.tab_path(session, "extract"),
+                                   {"userId": session["user_id"], "schema": schema})
+        if data.get("ok") is False:
+            return browser._fail(data.get("error") or "Camofox could not extract these fields.")
+        return browser._dumps({"success": True, "data": browser.policy.redact_output(data.get("data") or {})})
+
+    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
+
+
+def handle_wait(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    timeout_s = _int(args.get("timeout_s"), 10, 1, 60)
+    dismiss = str(args.get("dismiss_consent")).lower() == "true"
+
+    def body(session):
+        data = browser.client.post(browser.client.tab_path(session, "wait"),
+                                   {"userId": session["user_id"], "timeout": timeout_s * 1000, "dismissConsent": dismiss},
+                                   timeout=timeout_s + 15)
+        snapshot, count = browser._fetch_snapshot(session)
+        return browser._dumps({"success": True, "ready": bool(data.get("ready")), "snapshot": snapshot,
+                               "element_count": count})
+
+    return browser._with_tab(kwargs.get("task_id"), body, read_only=not dismiss)
+
+
+def handle_search(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    site, query = str(args.get("site") or ""), str(args.get("query") or "").strip()
+    if site not in _SEARCH_URLS or not query:
+        return browser._fail(f"Give a query and one of these sites: {', '.join(sorted(_SEARCH_URLS))}.")
+    return browser.browser_navigate(_SEARCH_URLS[site].format(quote(query, safe="")), task_id=kwargs.get("task_id"))
+
+
+def handle_youtube_transcript(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    url, language = str(args.get("url") or "").strip(), str(args.get("language") or "fr").strip()
+    if not url:
+        return browser._fail("A YouTube URL is required.")
+    try:
+        fallback = None
+        for lang in dict.fromkeys([language, "en"]):
+            data = browser.client.post("/youtube/transcript", {"url": url, "languages": [lang]}, timeout=180)
+            if data.get("status") != "ok" or not data.get("transcript"):
+                continue
+            # ponytail: no title = the server fell back to reading the page, which may return any caption track
+            # under the requested language code; trust it only when yt-dlp found nothing in either language
+            if data.get("video_title"):
+                break
+            fallback = fallback or data
+        else:
+            data = fallback
+        if not data:
+            return browser._fail("No captions for this video.")
+        transcript = browser.policy.truncate_snapshot(browser.policy.redact_text(data["transcript"]), max_chars=30000)
+        result = {"success": True, "title": data.get("video_title", ""), "video_id": data.get("video_id"),
+                  "language": data.get("language") if data.get("video_title") else "unknown", "transcript": transcript}
+        if not data.get("video_title"):
+            result["note"] = "Captions read from the page: their language may differ from the one asked."
+        return browser._dumps(result)
+    except Exception as e:
+        return browser._fail(f"Transcript failed: {e}")
+
+
 def register(ctx):
     tools = (
         (BROWSER_UPLOAD_FILE, handle_upload_file, check_upload_available, "📎"),
         (BROWSER_GET_DOWNLOADS, handle_get_downloads, check_downloads_available, "📥"),
         (BROWSER_TABS, handle_tabs, check_tabs_available, "🗂️"),
+        (BROWSER_LINKS, handle_links, check_downloads_available, "🔗"),
+        (BROWSER_ACTIONABLES, handle_actionables, check_downloads_available, "👆"),
+        (BROWSER_TABLE_ROWS, handle_table_rows, check_downloads_available, "📊"),
+        (BROWSER_EXTRACT, handle_extract, check_downloads_available, "🧲"),
+        (BROWSER_WAIT, handle_wait, check_downloads_available, "⏳"),
+        (BROWSER_SEARCH, handle_search, check_downloads_available, "🔎"),
+        (BROWSER_YOUTUBE_TRANSCRIPT, handle_youtube_transcript, check_downloads_available, "📺"),
     )
     for schema, handler, check, emoji in tools:
         if registry.get_entry(schema["name"]) is None:
