@@ -362,6 +362,28 @@ def test_transcript_prefers_ytdlp_over_page_fallback():
     assert json.loads(plugin.handle_youtube_transcript({"url": "https://youtu.be/x"}))["success"] is False
 
 
+def _server_window(yaml, offset=0, budget=80000 - 5000 - 200, tail=5000):
+    """Python copy of camofox-browser lib/snapshot.js windowSnapshot."""
+    total = len(yaml)
+    if total <= 80000:
+        return {"snapshot": yaml, "truncated": False, "totalChars": total}
+    offset = min(max(0, offset), total - tail)
+    end = offset + budget
+    more = end < total - tail
+    marker = f"\n[... truncated at char {end} of {total}. ...]\n" if more else "\n"
+    return {"snapshot": yaml[offset:end] + marker + yaml[-tail:], "truncated": True, "totalChars": total,
+            "hasMore": more, "nextOffset": end if more else None}
+
+
+def test_whole_snapshot_rebuilds_every_page():
+    plugin = _load()
+    for size in (500, 80001, 146224, 155000, 154800, 300000):
+        yaml = "".join(f"- line {i} [e{i}]\n" for i in range(size // 10))[:size]
+        assert plugin._whole_snapshot(lambda o: _server_window(yaml, o))["snapshot"] == yaml, size
+    broken = lambda o: {**_server_window("x" * 200000, o), "totalChars": 1}  # unexpected server shape
+    assert plugin._whole_snapshot(broken)["truncated"] is True  # first page kept, never a wrong tree
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

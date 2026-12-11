@@ -1,6 +1,7 @@
 """File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
 windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
-links, actionables, tables, extraction, waiting, site searches and YouTube captions.
+links, actionables, tables, extraction, waiting, site searches and YouTube captions. Snapshots over the
+server's 80 000-char page are fetched whole.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
@@ -127,6 +128,57 @@ def _save_download(filename, content: bytes) -> str:
     raise FileExistsError(f"could not pick a free name for {name}")
 
 
+_SERVER_TAIL_CHARS = 5000  # ponytail: camofox-browser lib/snapshot.js SNAPSHOT_TAIL_CHARS; the length check below catches a change
+_MAX_SNAPSHOT_PAGES = 40
+
+
+def _whole_snapshot(get_page, logger=None) -> dict:
+    """The server cuts a snapshot over 80 000 chars into pages (offset / nextOffset), each followed by the
+    page's last 5 000 chars. Fetch every page and rebuild the whole tree, so the stored full snapshot,
+    browser_get_images and the refs past the first page are not lost. Falls back to the first page."""
+    first = get_page(0)
+    if not first.get("truncated") or not first.get("hasMore"):
+        return first
+    total, data, offset, parts = int(first.get("totalChars") or 0), first, 0, []
+    for _ in range(_MAX_SNAPSHOT_PAGES):
+        text = data.get("snapshot") or ""
+        if not data.get("hasMore"):
+            chunk = text[:max(len(text) - _SERVER_TAIL_CHARS - 1, 0)]
+            parts.append(chunk)
+            missing = total - offset - len(chunk)
+            if missing > 0:
+                parts.append(text[-missing:])
+            break
+        end = int(data["nextOffset"])
+        parts.append(text[:end - offset])
+        offset, data = end, get_page(end)
+    whole = "".join(parts)
+    if len(whole) != total:
+        return first
+    return {**first, "snapshot": whole, "truncated": False, "hasMore": False, "nextOffset": None}
+
+
+def _install_whole_snapshot(browser) -> None:
+    """Wrap the camofox plugin's ``_snapshot_data`` (every snapshot read goes through it). Done once."""
+    original = getattr(browser, "_snapshot_data", None)
+    if original is None or getattr(original, "whole", False):
+        return
+    client = browser.client
+
+    def snapshot_data(session):
+        def page(offset):
+            if not offset:
+                return original(session)
+            return client.get(client.tab_path(session, "snapshot"), params={**client.user_params(session), "offset": offset})
+        try:
+            return _whole_snapshot(page)
+        except Exception:
+            return original(session)
+
+    snapshot_data.whole = True
+    browser._snapshot_data = snapshot_data
+
+
 def check_upload_available() -> bool:
     browser = _camofox()
     return bool(browser and browser.check_camofox_configured() and _uploads_dirs(browser.client)[0])
@@ -134,7 +186,10 @@ def check_upload_available() -> bool:
 
 def check_downloads_available() -> bool:
     browser = _camofox()
-    return bool(browser and browser.check_camofox_configured())
+    if not (browser and browser.check_camofox_configured()):
+        return False
+    _install_whole_snapshot(browser)  # checked when the tool list is built, once camofox has loaded
+    return True
 
 
 def handle_upload_file(args, **kwargs):
@@ -300,6 +355,7 @@ def check_tabs_available() -> bool:
     if not (browser and browser.check_camofox_configured()):
         return False
     _install_window_follow(browser)  # checked when the tool list is built, once camofox has loaded
+    _install_whole_snapshot(browser)
     return True
 
 
