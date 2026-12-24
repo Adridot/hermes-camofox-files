@@ -1,7 +1,7 @@
 """File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
 windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
 links, actionables, tables, extraction, waiting, site searches and YouTube captions. Snapshots over the
-server's 80 000-char page are fetched whole.
+server's 80 000-char page are fetched whole. browser_click_css clicks what the snapshot gives no ref to.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
@@ -514,6 +514,51 @@ BROWSER_YOUTUBE_TRANSCRIPT = {
 }
 
 
+BROWSER_CLICK_CSS = {
+    "name": "browser_click_css",
+    "description": "Real mouse click on a VISIBLE element that has no ref in browser_snapshot / browser_actionables: a <div> or <span> acting as a button, an <a> without href, a calendar arrow, an icon. Give its CSS selector, its text, or both. Several matches: the candidates are listed, call again with nth. Covered by a banner or dialog: it says by what, nothing is clicked. Same rules as browser_click for what needs the user's approval. Use it before ever asking the user to click for you, then check the effect with browser_snapshot.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "description": "CSS selector, e.g. '#send-message' or '.ui-datepicker-next'."},
+            "text": {"type": "string", "description": "Text the element shows, case ignored, e.g. 'Add a message'."},
+            "nth": {"type": "integer", "description": "Which candidate to click, 1 = the first."},
+        },
+        "required": [],
+    },
+}
+
+_CLICK_MARK = "data-hermes-click"
+# Finds the visible matches (open shadow roots included), marks the chosen one and says what covers it. Looking first
+# matters: on a selector that matches nothing visible, the server waits 30 s, then destroys the tab and its form; on
+# a covered element it clicks the overlay and answers ok.
+_FIND_JS = """((css, text, nth, mark) => {
+  const roots = [document];
+  for (const r of roots) for (const e of r.querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
+  const all = (q) => roots.flatMap(r => [...r.querySelectorAll(q)]);
+  const norm = (t) => (t || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const html = (e) => e.outerHTML.replace(/\\s+/g, ' ').slice(0, 130) + ' | text: ' + (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+  all('[' + mark + ']').forEach(e => e.removeAttribute(mark));
+  let found = all(css || 'body *').filter(e => {
+    const b = e.getBoundingClientRect();
+    return b.width && b.height && getComputedStyle(e).visibility === 'visible';
+  });
+  if (text) {
+    found = found.filter(e => norm(e.innerText || e.value).includes(norm(text)));
+    found = found.filter(e => !found.some(o => o !== e && e.contains(o)));
+  }
+  if (!found.length || (found.length > 1 && !nth) || nth > found.length)
+    return {count: found.length, candidates: found.slice(0, 10).map(html)};
+  const el = found[(nth || 1) - 1];
+  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  const b = el.getBoundingClientRect();
+  const top = el.getRootNode().elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+  if (top && !el.contains(top) && !top.contains(el)) return {count: 1, covered_by: html(top)};
+  el.setAttribute(mark, '1');
+  return {count: 1, element: html(el)};
+})"""
+
+
 def _int(value, default, low, high):
     try:
         return min(max(int(value), low), high)
@@ -570,6 +615,40 @@ def handle_actionables(args, **kwargs):
         return browser._dumps(result)
 
     return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
+
+
+def handle_click_css(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    client = browser.client
+    css, text = str(args.get("selector") or "").strip(), str(args.get("text") or "").strip()
+    nth = _int(args.get("nth"), 0, 0, 10000)
+    if not (css or text):
+        return browser._fail("Give a CSS selector, a text, or both.")
+    find = f"{_FIND_JS}({json.dumps(css)}, {json.dumps(text)}, {nth}, {json.dumps(_CLICK_MARK)})"
+
+    def body(session):
+        try:
+            found = client.post(client.tab_path(session, "evaluate"),
+                                {"userId": session["user_id"], "expression": find}).get("result") or {}
+        except Exception as e:
+            if browser._tab_gone(e):
+                raise
+            return browser._fail(f"The page refused this lookup (invalid CSS selector?): {e}")
+        found = browser.policy.redact_output(found)
+        if found.get("covered_by"):
+            return browser._fail(f"Not clicked: covered by {found['covered_by']}. Close that banner or dialog first "
+                                 "(browser_wait dismiss_consent=true, or browser_press Escape), then retry.")
+        if not found.get("element"):
+            hint = "pass nth" if found.get("count") else "check it with browser_console, or scroll/wait if it loads late"
+            return browser._dumps({"success": False, "error": f"Not clicked: {found.get('count', 0)} visible matches, {hint}.",
+                                   "candidates": found.get("candidates") or []})
+        data = client.post(client.tab_path(session, "click"),
+                           {"userId": session["user_id"], "selector": f"[{_CLICK_MARK}]:visible"})
+        return browser._dumps({"success": True, "clicked": found["element"], "url": data.get("url", "")})
+
+    return browser._with_tab(kwargs.get("task_id"), body)
 
 
 def handle_table_rows(args, **kwargs):
@@ -689,6 +768,7 @@ def register(ctx):
         (BROWSER_TABS, handle_tabs, check_tabs_available, "🗂️"),
         (BROWSER_LINKS, handle_links, check_downloads_available, "🔗"),
         (BROWSER_ACTIONABLES, handle_actionables, check_downloads_available, "👆"),
+        (BROWSER_CLICK_CSS, handle_click_css, check_downloads_available, "🎯"),
         (BROWSER_TABLE_ROWS, handle_table_rows, check_downloads_available, "📊"),
         (BROWSER_EXTRACT, handle_extract, check_downloads_available, "🧲"),
         (BROWSER_WAIT, handle_wait, check_downloads_available, "⏳"),

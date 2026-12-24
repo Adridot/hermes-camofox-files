@@ -335,6 +335,31 @@ def test_actionables_keep_only_useful_keys():
     assert out["inputs"] == [{"ref": "e3", "label": "Nom", "type": "text"}]
 
 
+def test_click_css_clicks_only_a_single_uncovered_match():
+    plugin, client, *_ = _env()
+    plugin._camofox()._tab_gone = lambda e: False
+    posted, found = [], {}
+
+    def post(path, body):
+        posted.append((path.rsplit("/", 1)[1], body))
+        return {"result": found} if path.endswith("/evaluate") else {"ok": True, "url": "u"}
+    client.post = post
+
+    def click(result, **args):
+        posted.clear(), found.clear(), found.update(result)
+        return json.loads(plugin.handle_click_css(args)), [p[0] for p in posted]
+    out, calls = click({"count": 1, "element": "<div id=send>"}, selector="#send")
+    assert out["success"] and out["clicked"] == "<div id=send>" and calls == ["evaluate", "click"]
+    assert '("#send", "", 0, ' in posted[0][1]["expression"]
+    out, calls = click({"count": 2, "candidates": ["<a>", "<b>"]}, text="Suivant")
+    assert not out["success"] and out["candidates"] == ["<a>", "<b>"] and calls == ["evaluate"]
+    out, calls = click({"count": 0, "candidates": []}, selector="#nope")
+    assert not out["success"] and calls == ["evaluate"], "no click: the server would destroy the tab after 30 s"
+    out, calls = click({"count": 1, "covered_by": "<div id=banner>"}, selector="#send")
+    assert not out["success"] and "banner" in out["error"] and calls == ["evaluate"]
+    assert not click({}, selector=" ")[0]["success"]
+
+
 def test_wait_then_snapshot():
     plugin, calls = _reads({"/wait": {"ok": True, "ready": True}})
     out = json.loads(plugin.handle_wait({"timeout_s": 500, "dismiss_consent": True}))

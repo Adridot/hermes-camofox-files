@@ -1,7 +1,7 @@
 name: camofox-files
 label: Camofox files
 kind: standalone
-version: 0.2.0
+version: 0.3.0
 author: Adrien Didot
 homepage: https://github.com/Adridot/hermes-camofox-files
 requires_hermes: ">=0.23.6"
@@ -14,6 +14,7 @@ description: >
   a sign-in) become the current tab, and browser_tabs lists, switches, opens and closes windows.
   Cheaper reads than a full snapshot: browser_links, browser_actionables, browser_table_rows,
   browser_extract, browser_wait, browser_search (site searches) and browser_youtube_transcript.
+  browser_click_css clicks a visible element that has no ref (a div acting as a button).
   Needs the official camofox plugin.
 provides_tools:
   - browser_upload_file
@@ -21,6 +22,7 @@ provides_tools:
   - browser_tabs
   - browser_links
   - browser_actionables
+  - browser_click_css
   - browser_table_rows
   - browser_extract
   - browser_wait

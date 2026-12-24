@@ -18,6 +18,10 @@ browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these 
   brings it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat
   stays open), `close` closes one.
 
+- **`browser_click_css(selector?, text?, nth?)`** clicks a visible element the snapshot gives no ref to: a `<div>`
+  acting as a button, an `<a>` without `href`, a calendar arrow. It looks the element up first, so nothing is
+  clicked when it is missing, ambiguous (the candidates are listed, `nth` picks one) or covered by a banner.
+
 Reading tools, for routes of camofox-browser the official plugin does not call. Each answers with far fewer
 tokens than a full `browser_snapshot`:
 
