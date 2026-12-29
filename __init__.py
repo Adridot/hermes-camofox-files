@@ -212,38 +212,34 @@ def _save_download_stream(filename, chunks, metadata=None):
     raise FileExistsError(f"Could not pick a free name for {name}")
 
 
-def _save_download(filename, content: bytes) -> str:
-    return _save_download_stream(filename, [content])[0]
-
-
 _SERVER_TAIL_CHARS = 5000  # ponytail: camofox-browser lib/snapshot.js SNAPSHOT_TAIL_CHARS; the length check below catches a change
 _MAX_SNAPSHOT_PAGES = 40
 
 
-def _whole_snapshot(get_page, logger=None) -> dict:
+def _whole_snapshot(get_page) -> dict:
     """The server cuts a snapshot over 80 000 chars into pages (offset / nextOffset), each followed by the
     page's last 5 000 chars. Fetch every page and rebuild the whole tree, so the stored full snapshot,
-    browser_get_images and the refs past the first page are not lost. Falls back to the first page."""
+    browser_get_images and the refs past the first page are not lost. Falls back to the first page.
+    The server counts UTF-16 code units (an emoji is two), hence the bytes: two per unit."""
     first = get_page(0)
     if not first.get("truncated") or not first.get("hasMore"):
         return first
-    total, data, offset, parts = int(first.get("totalChars") or 0), first, 0, []
+    total, data, tree = 2 * int(first.get("totalChars") or 0), first, b""
     for _ in range(_MAX_SNAPSHOT_PAGES):
-        text = data.get("snapshot") or ""
+        raw = (data.get("snapshot") or "").encode("utf-16-le", "surrogatepass")
         if not data.get("hasMore"):
-            chunk = text[:max(len(text) - _SERVER_TAIL_CHARS - 1, 0)]
-            parts.append(chunk)
-            missing = total - offset - len(chunk)
+            tree += raw[:max(len(raw) - 2 * _SERVER_TAIL_CHARS - 2, 0)]
+            missing = total - len(tree)
             if missing > 0:
-                parts.append(text[-missing:])
+                tree += raw[-missing:]
             break
         end = int(data["nextOffset"])
-        parts.append(text[:end - offset])
-        offset, data = end, get_page(end)
-    whole = "".join(parts)
-    if len(whole) != total:
+        tree += raw[:2 * end - len(tree)]
+        data = get_page(end)
+    if len(tree) != total:
         return first
-    return {**first, "snapshot": whole, "truncated": False, "hasMore": False, "nextOffset": None}
+    return {**first, "snapshot": tree.decode("utf-16-le", "replace"), "truncated": False, "hasMore": False,
+            "nextOffset": None}
 
 
 def _install_whole_snapshot(browser) -> None:
@@ -374,19 +370,21 @@ def _download_failure(stage, exc):
     return failure
 
 
-def _collect_downloads(browser, session) -> dict:
-    """Save this tab's new completed downloads (each once: the server keeps one 15 min) and report the rest."""
+def _collect_downloads(browser, session, automatic=False) -> dict:
+    """Save this tab's new completed downloads (each once: the server keeps one 15 min) and report the rest.
+    ``automatic`` (after an action) leaves a transfer that already failed to browser_get_downloads."""
     client = browser.client
     listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
     limits = {key: value for key, value in (listed.get("limits") or {}).items()
               if key in {"artifactBytes", "cacheBytes", "inlineBytes"} and type(value) is int and value > 0}
     limits["collectorArtifactBytes"] = _collector_limit()
     seen = session.setdefault("saved_downloads", set())
+    failed_transfers = session.setdefault("failed_transfers", set())
     inline_cache = {}
     files, pending, failed = [], [], []
     for item in listed.get("downloads") or []:
         download_id = str(item.get("id") or "")
-        if not download_id or download_id in seen:
+        if not download_id or download_id in seen or (automatic and download_id in failed_transfers):
             continue
         filename = item.get("filename") or item.get("suggestedFilename") or ""
         if item.get("failure") or item.get("state") == "failed":
@@ -410,6 +408,7 @@ def _collect_downloads(browser, session) -> dict:
                     if transfer_method == "content":
                         content.close()
             except Exception as exc:
+                failed_transfers.add(download_id)
                 failure = _download_failure("transfer", exc)
                 if not failure["retryable"]:
                     seen.add(download_id)
@@ -437,6 +436,7 @@ def _collect_tabs(browser, session, tabs, *, automatic=False):
     # Serialize the check/save/mark operation only within that session.
     with session.setdefault("download_lock", threading.Lock()):
         session.setdefault("saved_downloads", set())
+        session.setdefault("failed_transfers", set())
         return _collect_tabs_locked(browser, session, tabs, automatic)
 
 
@@ -446,7 +446,7 @@ def _collect_tabs_locked(browser, session, tabs, automatic):
     missing_tab = None
     for tab in dict.fromkeys(tabs):
         try:
-            found = _collect_downloads(browser, {**session, "tab_id": tab})
+            found = _collect_downloads(browser, {**session, "tab_id": tab}, automatic)
         except Exception as exc:
             if (not automatic and tab == session["tab_id"] and isinstance(exc, HTTPError)
                     and exc.response is not None and exc.response.status_code in (404, 410)):
@@ -495,7 +495,7 @@ def handle_get_downloads(args, **kwargs):
 
 BROWSER_TABS = {
     "name": "browser_tabs",
-    "description": "Windows and tabs of your browser session. A popup or a link that opens a new window (customer-service chat, message, sign-in) is followed automatically: the tool result then carries 'new_window'. action=list shows every open window; switch goes back to one (it also comes to the front on the user's screen); open loads a URL in a second tab WITHOUT leaving the current page, so a live chat or a half-filled form stays open while you check something else; close closes one you no longer need.",
+    "description": "Windows and tabs of your browser session. A popup or a link that opens a new window (customer-service chat, message, sign-in) is followed automatically: the tool result then carries 'new_window'. action=list shows every open window; switch goes back to one (it also comes to the front on the user's screen); open loads a URL in a second tab WITHOUT leaving the current page, so a live chat or a half-filled form stays open while you check something else; close closes one you no longer need. After open, switch or a followed window, call browser_snapshot before acting.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -530,6 +530,8 @@ def _follow_new_window(client, session):
     tab, previous = new[-1], session["tab_id"]
     session["tab_id"] = tab["tabId"]
     session["window_needs_snapshot"] = True
+    # A download may start on any of these windows after this look: browser_get_downloads polls them all.
+    session.setdefault("download_tabs", set()).update({previous, *(t["tabId"] for t in new)})
     return {"tab_id": tab["tabId"], "url": tab.get("url", ""), "title": tab.get("title", ""),
             "previous_tab_id": previous,
             "note": "A new window opened and is now the current tab. Call browser_snapshot before clicking; "
@@ -549,14 +551,15 @@ def _install_window_follow(browser) -> None:
         def fetch_snapshot(session, offset=0):
             tab = session["tab_id"]
             snapshot = fetch(session, offset)
-            if snapshot["snapshot"] and session["tab_id"] == tab:
+            if session["tab_id"] == tab:  # an empty snapshot counts: a blank window has nothing to show
                 session.pop("window_needs_snapshot", None)
             return snapshot
         browser._fetch_snapshot = fetch_snapshot
 
     def run_on_tab(session, body, *, read_only=False):
         opened = _follow_new_window(browser.client, session)  # since the last call: late popup, or opened by hand
-        if session.get("window_needs_snapshot") and not read_only:
+        collects = getattr(body, "collects_downloads", False)  # browser_get_downloads sends nothing to the page
+        if session.get("window_needs_snapshot") and not read_only and not collects:
             # A reference or selector prepared on the opener may also match an ad.
             refusal = {"success": False, "error": "Window changed. Nothing was sent. "
                        "Call browser_snapshot on the intended tab before acting."}
@@ -566,14 +569,12 @@ def _install_window_follow(browser) -> None:
         out = original(session, body, read_only=read_only)
         opened = _follow_new_window(browser.client, session) or opened  # opened by this very action
         downloads = None
-        if not read_only and not getattr(body, "collects_downloads", False):
+        if not read_only and not collects:
             # A click can start a file on the opener and open a popup at the same time.
             # Keep the new window available for legitimate sign-ins and PDF viewers.
             targets = [session["tab_id"]]
             if opened and opened.get("previous_tab_id"):
                 targets.insert(0, opened["previous_tab_id"])
-                # saveAs may not have published a record yet. Poll the opener as well.
-                session.setdefault("download_tabs", set()).update(targets)
             found = _collect_tabs(browser, session, targets, automatic=True)
             if found["files"] or found.get("in_progress") or found.get("failed"):
                 downloads = found
@@ -593,6 +594,25 @@ def _install_window_follow(browser) -> None:
 
     run_on_tab.follows_windows = True
     browser._run_on_tab = run_on_tab
+
+    scroll, steps = getattr(browser, "browser_scroll", None), getattr(browser, "_SCROLL_REPEAT", None)
+    if scroll is None or steps is None:
+        return
+
+    def browser_scroll(direction, task_id=None):
+        """The camofox plugin scrolls in several actions and returns the last result only, which would drop a
+        download or a new window reported by an earlier one. Same steps, one action."""
+        if direction not in ("up", "down"):
+            return scroll(direction, task_id=task_id)
+
+        def body(session):
+            for _ in range(steps):
+                browser.client.post(browser.client.tab_path(session, "scroll"),
+                                    {"userId": session["user_id"], "direction": direction})
+            return browser._dumps({"success": True, "scrolled": direction})
+        return browser._with_tab(task_id, body)
+
+    browser.browser_scroll = browser_scroll
 
 
 def check_tabs_available() -> bool:
@@ -618,12 +638,13 @@ def handle_tabs(args, **kwargs):
                 return browser._dumps(refusal)
             data = client.create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
             session["tab_id"] = data.get("tabId")
+            session["window_needs_snapshot"] = True
             session["known_tabs"] = {t["tabId"] for t in _session_tabs(client, session)}
             if data.get("download") is True:
                 return browser._dumps({"success": True, "tab_id": session["tab_id"], "download": True,
                                        "note": "Download started. Call browser_get_downloads on this tab."})
             return browser._dumps({"success": True, "tab_id": session["tab_id"], "url": data.get("url") or url,
-                                   "note": "The new tab is current; the other windows stay open."})
+                                   "note": "The new tab is current; the other windows stay open. Call browser_snapshot before acting."})
         tabs = _session_tabs(client, session)
         session["known_tabs"] = {t["tabId"] for t in tabs}
         listing = [{"tab_id": t["tabId"], "url": t.get("url", ""), "title": t.get("title", ""),
@@ -635,6 +656,8 @@ def handle_tabs(args, **kwargs):
         if tab_id not in session["known_tabs"]:
             return browser._fail(f"Unknown tab_id {tab_id!r}: call browser_tabs action=list.")
         if action == "switch":
+            if session["tab_id"] != tab_id:  # refs are numbered per window: e1 is another button there
+                session["window_needs_snapshot"] = True
             session["tab_id"] = tab_id
             try:
                 client.post(client.tab_path(session, "activate"), {"userId": session["user_id"]})
@@ -645,6 +668,7 @@ def handle_tabs(args, **kwargs):
         client.delete(f"/tabs/{tab_id}", client.user_params(session))
         if session["tab_id"] == tab_id:
             client.resync_tab(session)
+            session["window_needs_snapshot"] = True
         return browser._dumps({"success": True, "closed": tab_id, "current_tab_id": session["tab_id"]})
     except Exception as e:
         return browser._fail(str(e))

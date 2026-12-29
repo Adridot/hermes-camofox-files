@@ -266,7 +266,7 @@ class FakeTabsClient:
         session["tab_id"] = mine[-1]["tabId"] if mine else None
 
 
-def _windows():
+def _windows(snapshot=None):
     client, seen = FakeTabsClient(), []
 
     def run_on_tab(session, body, read_only=False):
@@ -274,7 +274,9 @@ def _windows():
 
     browser = SimpleNamespace(
         client=client, _run_on_tab=run_on_tab, check_camofox_configured=lambda: True,
-        _fetch_snapshot=lambda session, offset=0: {"snapshot": f"Current window from {offset}", "element_count": 0},
+        _fetch_snapshot=lambda session, offset=0: {
+            "snapshot": f"Current window from {offset}" if snapshot is None else snapshot, "element_count": 0},
+        browser_scroll=lambda direction, task_id=None: f"official {direction}", _SCROLL_REPEAT=5,
         policy=SimpleNamespace(navigation_policy_error=lambda url: (url, None), redact_output=lambda v: v),
         _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
     plugin = _load()
@@ -355,6 +357,73 @@ def test_late_opener_capture_can_be_polled_from_popup():
     assert not json.loads(plugin.handle_get_downloads({}))["files"]
 
 
+def test_popup_found_by_a_read_keeps_the_opener_polled():
+    _env()
+    plugin, client, action, _ = _windows()
+    action(read_only=True)
+    client.tabs.append({"tabId": "pop", "listItemId": "task_a"})
+    assert action(read_only=True)["new_window"]["tab_id"] == "pop"
+    get = client.get
+    client.get = lambda path, params=None: (
+        {"downloads": [dict(id="late", filename="late.pdf", state="completed")]}
+        if path == "/tabs/opener/downloads" else get(path, params))
+    client.bodies["late"] = b"late"
+    assert json.loads(plugin.handle_get_downloads({}))["files"][0]["tab_id"] == "opener"
+
+
+def test_blank_window_is_released_by_an_empty_snapshot():
+    plugin, client, action, _ = _windows(snapshot="")
+    action()
+    action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a", "url": "about:blank"}))
+    assert not action()["success"]
+    plugin._camofox()._fetch_snapshot(client.session)
+    assert action()["success"]
+
+
+def test_current_pdf_of_a_new_window_needs_no_snapshot():
+    _env()
+    plugin, client, action, _ = _windows()
+    action()
+    action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))
+    assert json.loads(plugin.handle_get_downloads({"current_pdf": True}))["success"]
+    assert client.calls == [("POST", "/tabs/pop/fetch-current-resource")]
+    assert not action()["success"]  # acting on the page still does
+
+
+def test_scroll_reports_the_download_and_window_of_any_step():
+    _env()
+    plugin, client, action, _ = _windows()
+    action()
+    post, client.bodies["d"] = client.post, b"x"
+
+    def first_step(path, body):
+        if not client.calls:
+            client.downloads.append(dict(id="d", filename="late.pdf", state="completed"))
+            client.tabs.append({"tabId": "pop", "listItemId": "task_a"})
+        return post(path, body)
+    client.post = first_step
+    result = json.loads(plugin._camofox().browser_scroll("down"))
+    assert result["scrolled"] == "down" and result["new_window"]["tab_id"] == "pop"
+    assert result["downloads"]["files"][0]["filename"] == "late.pdf"
+    assert client.calls == [("POST", "/tabs/opener/scroll")] * 5
+    assert plugin._camofox().browser_scroll("left") == "official left"
+
+
+def test_failed_transfer_is_replayed_only_on_request():
+    _env()
+    plugin, client, action, _ = _windows()
+    client.downloads = [dict(id="d", filename="big.zip", state="completed")]
+    requested = []
+
+    def request(method, path, **kwargs):
+        requested.append(path)
+        raise ConnectionError("cut")
+    client.request = request
+    assert action()["downloads"]["failed"][0]["retryable"]
+    assert "downloads" not in action() and len(requested) == 1
+    assert json.loads(plugin.handle_get_downloads({}))["failed"] and len(requested) == 2
+
+
 def test_opener_download_survives_popup():
     plugin, client, action, seen = _windows()
     action(read_only=True)
@@ -407,12 +476,19 @@ def test_tabs_list_switch_open_close():
     assert [t["tab_id"] for t in listing] == ["opener"]  # other sessions' tabs are not shown
     opened = json.loads(plugin.handle_tabs({"action": "open", "url": "https://shop/orders"}))
     assert opened["tab_id"] == "second" and client.session["tab_id"] == "second"
+    snapshot = lambda: plugin._camofox()._fetch_snapshot(client.session)
+    assert not action()["success"]  # refs of the previous tab must not act here
+    snapshot()
     assert "new_window" not in action()  # its own new tab is not reported as a new window
     assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "opener"}))["success"] is True
     assert client.session["tab_id"] == "opener" and ("POST", "/tabs/opener/activate") in client.calls
+    assert not action()["success"]
+    snapshot()
+    json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "opener"}))
+    assert action()["success"]  # already there: nothing changed
     assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "other"}))["success"] is False
     closed = json.loads(plugin.handle_tabs({"action": "close", "tab_id": "opener"}))
-    assert closed["current_tab_id"] == "second"
+    assert closed["current_tab_id"] == "second" and not action()["success"]
 
 
 def _reads(answers):
@@ -563,14 +639,15 @@ def test_transcript_prefers_ytdlp_over_page_fallback():
 
 def _server_window(yaml, offset=0, budget=80000 - 5000 - 200, tail=5000):
     """Python copy of camofox-browser lib/snapshot.js windowSnapshot."""
-    total = len(yaml)
+    units = yaml.encode("utf-16-le")
+    total, cut = len(units) // 2, lambda a, b=None: units[2 * a:None if b is None else 2 * b].decode("utf-16-le", "surrogatepass")
     if total <= 80000:
         return {"snapshot": yaml, "truncated": False, "totalChars": total}
     offset = min(max(0, offset), total - tail)
     end = offset + budget
     more = end < total - tail
     marker = f"\n[... truncated at char {end} of {total}. ...]\n" if more else "\n"
-    return {"snapshot": yaml[offset:end] + marker + yaml[-tail:], "truncated": True, "totalChars": total,
+    return {"snapshot": cut(offset, end) + marker + cut(total - tail), "truncated": True, "totalChars": total,
             "hasMore": more, "nextOffset": end if more else None}
 
 
@@ -579,6 +656,9 @@ def test_whole_snapshot_rebuilds_every_page():
     for size in (500, 80001, 146224, 155000, 154800, 300000):
         yaml = "".join(f"- line {i} [e{i}]\n" for i in range(size // 10))[:size]
         assert plugin._whole_snapshot(lambda o: _server_window(yaml, o))["snapshot"] == yaml, size
+    for pad in range(2):  # an emoji is two units on the server, and a page may end between them
+        yaml = "x" * pad + "😀" * 100000 + "\n- fin"
+        assert plugin._whole_snapshot(lambda o: _server_window(yaml, o))["snapshot"] == yaml
     broken = lambda o: {**_server_window("x" * 200000, o), "totalChars": 1}  # unexpected server shape
     assert plugin._whole_snapshot(broken)["truncated"] is True  # first page kept, never a wrong tree
 

@@ -12,7 +12,7 @@ browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these 
   When an action opens another window, the result includes downloads from both windows and gives
   their `tab_id`. For an `in_progress` file, poll without repeating the click or `current_pdf`.
   A `failed` entry distinguishes capture, listing and transfer. Retry a retryable transfer once
-  from the same tab with `browser_get_downloads`. A successful file can coexist with a failure
+  from the same tab with `browser_get_downloads`; later actions do not replay it. A successful file can coexist with a failure
   in the other window. Concurrent polls in one session share the same saved IDs.
   The `limits` object shows service limits when provided and the local `collectorArtifactBytes`.
   A missing binary response (404) permits a bounded inline fallback, with size and SHA-256
@@ -22,8 +22,9 @@ browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these 
   every popup (`window.open`, `target=_blank`, one opened by hand over VNC) under the opener's session, but
   the official plugin only drives the tab it opened. With this plugin, each `browser_*` call first and last
   looks for a window it has not seen: it becomes the current tab and the result carries `new_window`
-  (its URL and the `previous_tab_id`). After a window change, select the intended tab and call
-  `browser_snapshot` before acting again. `list` shows the session's windows, `switch` goes back to one and
+  (its URL and the `previous_tab_id`). After a window change (followed, `switch`, `open` or `close`), actions are
+  refused until `browser_snapshot` has run, because refs are numbered per window. Reads and
+  `browser_get_downloads` stay available. `list` shows the session's windows, `switch` goes back to one and
   brings it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat
   stays open), `close` closes one.
 

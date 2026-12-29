@@ -1,7 +1,7 @@
 name: camofox-files
 label: Camofox files
 kind: standalone
-version: 0.4.0
+version: 0.4.1
 author: Adrien Didot
 homepage: https://github.com/Adridot/hermes-camofox-files
 requires_hermes: ">=0.23.6"
