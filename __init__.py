@@ -1,25 +1,32 @@
 """File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
 windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
 links, actionables, tables, extraction, waiting, site searches and YouTube captions. Snapshots over the
-server's 80 000-char page are fetched whole. browser_click_css clicks what the snapshot gives no ref to.
+server's 80 000-char page are fetched whole. browser_click_css clicks what the snapshot gives no ref to;
+browser_http_login answers the browser's own login window (HTTP Basic, Digest) from the vault.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
 
+import base64
+import hashlib
 import json
 import os
 import re
 import shutil
+import threading
 import time
+import unicodedata
 import uuid
 from importlib import import_module
 from urllib.parse import quote
+
+from requests import HTTPError
 
 from tools.registry import registry
 
 _STAGING_PREFIX = "hermes-upload-"
 _STAGING_TTL_S = 24 * 3600
-_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 _INACTIVE = '{"success": false, "error": "The camofox plugin is not active."}'
 
 BROWSER_UPLOAD_FILE = {
@@ -43,7 +50,7 @@ BROWSER_UPLOAD_FILE = {
 
 BROWSER_GET_DOWNLOADS = {
     "name": "browser_get_downloads",
-    "description": "A download started by browser_click is saved by the click itself (its result carries 'downloads'). Call this for a download still in progress, or with current_pdf for a PDF the tab displays. Saves the files the current tab downloaded into the Hermes document cache and return their paths, which you can read or share with the user by including MEDIA:<path> in your response. Each download is returned once. Set 'current_pdf' when a PDF is displayed in the tab instead of being downloaded. Requires browser_navigate first.",
+    "description": "browser_click saves completed downloads and returns downloads.files. Poll this tool for pending downloads or to retry a transfer from the original capture without clicking again. Returns private cache paths once per download, in_progress, failed (stage and tab_id), and limits in bytes. Use current_pdf=true only once to capture a PDF displayed in the tab. Requires browser_navigate first.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -55,6 +62,38 @@ BROWSER_GET_DOWNLOADS = {
         "required": [],
     },
 }
+
+
+BROWSER_HTTP_LOGIN = {
+    "name": "browser_http_login",
+    "description": "Sign in to a site that asks for its login in the browser's own small window (HTTP Basic or Digest) instead of a form on the page. Sign: clicking the login link shows \"Accès refusé\", \"401\" or \"Unauthorized\" at once, and browser_vault fill finds no login field. Uses a saved login from browser_vault action=list; the password never enters the conversation. Opens the page once accepted, and the site stays signed in. One attempt per call: never retry rejected codes. Requires browser_navigate on that site first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "handle": {"type": "string", "description": "The saved login's handle, from browser_vault action=list"},
+            "url": {"type": "string", "description": "Address of the protected page, on the same site (default: the current page)"},
+        },
+        "required": ["handle"],
+    },
+}
+
+# Firefox answers a request that carries a login from it, then keeps the login for later pages, and Camofox
+# cancels its own login window. Synchronous on purpose: vault scripts must not return a promise.
+_HTTP_LOGIN_JS = """(() => {
+  const url = new URL(%(url)s, location.href);
+  if (location.origin !== %(origin)s || url.origin !== location.origin) return {__proto__: null, moved: true};
+  const get = (...login) => {
+    const x = new XMLHttpRequest();
+    x.open("GET", url.href, false, ...login);
+    x.send();
+    return x;
+  };
+  const first = get();
+  const out = {__proto__: null, url: url.href, before: first.status,
+               scheme: (first.getResponseHeader("www-authenticate") || "").split(" ")[0]};
+  if (first.status === 401) out.after = get(%(user)s, %(password)s).status;
+  return out;
+})()"""
 
 
 def _camofox():
@@ -110,22 +149,71 @@ def _stage_upload(host_path: str, uploads_dir: str) -> str:
     return os.path.relpath(target, real_dir)
 
 
-def _save_download(filename, content: bytes) -> str:
-    """Write a download under ``cache/documents`` without overwriting; return the agent-visible path."""
+class _DownloadError(ValueError):
+    """Local diagnostic with no response bodies, filenames or signed URLs."""
+
+
+class _CollectorLimitError(_DownloadError):
+    """Polling the same capture cannot change a local byte ceiling."""
+
+
+def _collector_limit():
+    maximum = int(os.environ.get("CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES", 1024 ** 3))
+    if maximum <= 0:
+        raise _DownloadError("Download byte limit must be positive.")
+    return maximum
+
+
+def _download_filename(filename):
+    name = unicodedata.normalize("NFC", str(filename or "").encode("utf-8", "replace").decode())
+    name = _UNSAFE_FILENAME.sub("_", name).strip().lstrip(". ") or "download"
+    stem, ext = os.path.splitext(name)
+    if len(ext.encode()) > 20:
+        stem, ext = name, ""
+    # Leave space for a collision suffix, including with older Camofox servers.
+    return stem.encode()[:200 - len(ext.encode())].decode("utf-8", "ignore") + ext
+
+
+def _save_download_stream(filename, chunks, metadata=None):
+    """Stream into a private file and verify capture invariants before returning its path."""
     from hermes_constants import get_hermes_dir
     from tools.credential_files import to_agent_visible_cache_path
+    metadata = metadata or {}
+    maximum = _collector_limit()
     folder = get_hermes_dir("cache/documents", "document_cache")
     folder.mkdir(parents=True, exist_ok=True)
-    name = _UNSAFE_FILENAME.sub("_", str(filename or "")).strip().lstrip(".")[:200] or "download"
+    name = _download_filename(filename)
     stem, ext = os.path.splitext(name)
     for candidate in (name, f"{stem}-{uuid.uuid4().hex[:8]}{ext}"):
+        target = folder / candidate
         try:
-            with open(folder / candidate, "xb") as fh:
-                fh.write(content)
-            return to_agent_visible_cache_path(str(folder / candidate))
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
-    raise FileExistsError(f"could not pick a free name for {name}")
+        try:
+            count, digest = 0, hashlib.sha256()
+            with os.fdopen(descriptor, "wb") as handle:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    count += len(chunk)
+                    if count > maximum:
+                        raise _CollectorLimitError("Browser capture exceeds the configured download byte limit.")
+                    digest.update(chunk)
+                    handle.write(chunk)
+            actual_digest = digest.hexdigest()
+            if ((metadata.get("bytes") is not None and count != metadata["bytes"])
+                    or (metadata.get("sha256") and actual_digest != metadata["sha256"])):
+                raise _DownloadError("Browser download bytes differ from capture metadata.")
+            return to_agent_visible_cache_path(str(target)), count, actual_digest
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    raise FileExistsError(f"Could not pick a free name for {name}")
+
+
+def _save_download(filename, content: bytes) -> str:
+    return _save_download_stream(filename, [content])[0]
 
 
 _SERVER_TAIL_CHARS = 5000  # ponytail: camofox-browser lib/snapshot.js SNAPSHOT_TAIL_CHARS; the length check below catches a change
@@ -163,15 +251,12 @@ def _install_whole_snapshot(browser) -> None:
     original = getattr(browser, "_snapshot_data", None)
     if original is None or getattr(original, "whole", False):
         return
-    client = browser.client
 
-    def snapshot_data(session):
-        def page(offset):
-            if not offset:
-                return original(session)
-            return client.get(client.tab_path(session, "snapshot"), params={**client.user_params(session), "offset": offset})
+    def snapshot_data(session, offset=0):
+        if offset:  # the camofox plugin reading on from its own next_offset
+            return original(session, offset)
         try:
-            return _whole_snapshot(page)
+            return _whole_snapshot(lambda start: original(session, start))
         except Exception:
             return original(session)
 
@@ -217,11 +302,87 @@ def handle_upload_file(args, **kwargs):
     return browser._with_tab(kwargs.get("task_id"), upload)
 
 
+def _download_content(client, session, item, inline_cache, limits):
+    """Use the documented inline route only for an existing completed capture's 404."""
+    download_id = str(item["id"])
+    try:
+        response = client.request(
+            "get", client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
+            params=client.user_params(session), stream=True, timeout=(15, 120),
+        )
+        return response, "content"
+    except HTTPError as error:
+        if error.response is None or error.response.status_code != 404:
+            raise
+
+    # Older server/plugin combinations can list a completed capture while the
+    # binary content route cannot resolve it. Keep the same authenticated tab,
+    # owner and 20 MiB inline limit; verify the bytes against capture metadata.
+    maximum = min(20 * 1024 * 1024, limits.get("inlineBytes", 20 * 1024 * 1024), limits["collectorArtifactBytes"])
+    if not isinstance(item.get("bytes"), int) or not 0 <= item["bytes"] <= maximum:
+        raise _DownloadError("The browser capture exceeds the inline limit after HTTP 404.")
+    if "by_id" not in inline_cache:
+        # This endpoint returns every eligible body in this tab, even for one 404.
+        inline_cache["by_id"] = {}  # never refetch the full list if that request fails
+        listed = client.get(
+            client.tab_path(session, "downloads"),
+            params={**client.user_params(session), "includeData": "true", "maxBytes": maximum},
+        )
+        inline_cache["by_id"] = {str(entry.get("id")): entry for entry in listed.get("downloads", [])}
+    inline = inline_cache["by_id"].pop(download_id, None)
+    if inline and inline.get("dataSkipped") == "max_bytes_exceeded":
+        # The service bounds the whole inline response. Fetch only this omitted
+        # capture, on the same authenticated tab, rather than replaying the batch.
+        listed = client.get(
+            client.tab_path(session, "downloads"),
+            params={**client.user_params(session), "includeData": "true", "maxBytes": maximum,
+                    "downloadId": download_id},
+        )
+        inline = next((entry for entry in listed.get("downloads", [])
+                       if str(entry.get("id")) == download_id), None)
+    if not inline or inline.get("state") != "completed" or inline.get("failure"):
+        raise _DownloadError("The completed browser capture is no longer available.")
+    encoded = inline.get("dataBase64")
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((maximum + 2) // 3):
+        raise _DownloadError("The browser capture has no bounded inline content.")
+    content = base64.b64decode(encoded, validate=True)
+    if (len(content) > maximum or len(content) != item.get("bytes")
+            or not item.get("sha256")
+            or hashlib.sha256(content).hexdigest() != item["sha256"]):
+        raise _DownloadError("Browser download bytes differ from capture metadata.")
+    return content, "inline_compatibility"
+
+
+def _download_failure(stage, exc):
+    """Expose the failed step without leaking request URLs, response text or credentials."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(exc, _DownloadError):
+        message = str(exc)
+    elif isinstance(status, int):
+        message = f"HTTP {status} during download {stage}."
+    else:
+        message = f"Download {stage} failed ({type(exc).__name__})."
+    failure = {"stage": stage, "error": message, "retryable": status not in (401, 403)}
+    if stage == "transfer":
+        failure.update(capture_state="completed", transfer_state="failed")
+    if isinstance(exc, _CollectorLimitError):
+        failure.update(retryable=False, hint="Preserve the capture and report the collector limit.")
+    elif failure["retryable"]:
+        failure["hint"] = "Keep the tab. Retry browser_get_downloads once without current_pdf or another click."
+    else:
+        failure["hint"] = "Access denied. Do not retry or use another route."
+    return failure
+
+
 def _collect_downloads(browser, session) -> dict:
     """Save this tab's new completed downloads (each once: the server keeps one 15 min) and report the rest."""
     client = browser.client
     listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
+    limits = {key: value for key, value in (listed.get("limits") or {}).items()
+              if key in {"artifactBytes", "cacheBytes", "inlineBytes"} and type(value) is int and value > 0}
+    limits["collectorArtifactBytes"] = _collector_limit()
     seen = session.setdefault("saved_downloads", set())
+    inline_cache = {}
     files, pending, failed = [], [], []
     for item in listed.get("downloads") or []:
         download_id = str(item.get("id") or "")
@@ -230,27 +391,83 @@ def _collect_downloads(browser, session) -> dict:
         filename = item.get("filename") or item.get("suggestedFilename") or ""
         if item.get("failure") or item.get("state") == "failed":
             seen.add(download_id)
-            entry = {"filename": filename, "error": str(item.get("failure") or "failed")}
+            entry = {"filename": filename, "error": str(item.get("failure") or "failed"),
+                     "stage": "capture", "capture_state": "failed", "retryable": False}
             # blob: downloads (file built by the page) need the local camofox-browser fix of 11/12/2026, which saves
             # them like any download; without it they fail with "Permission denied to access property constructor".
             entry["hint"] = ("Do not retry with JavaScript or a screenshot. Click the download link again once; if it still "
                              "fails, look for a direct link or an e-mail copy of the file, then tell the user what failed.")
             failed.append(entry)
         elif item.get("state") == "completed":
-            resp = client.get_raw(client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
-                                  params=client.user_params(session))
-            saved = _save_download(filename, resp.content)
+            try:
+                if isinstance(item.get("bytes"), int) and item["bytes"] > limits["collectorArtifactBytes"]:
+                    raise _CollectorLimitError("Browser capture exceeds the configured download byte limit.")
+                content, transfer_method = _download_content(client, session, item, inline_cache, limits)
+                try:
+                    chunks = content.iter_content(chunk_size=1024 * 1024) if transfer_method == "content" else [content]
+                    saved, count, digest = _save_download_stream(filename, chunks, item)
+                finally:
+                    if transfer_method == "content":
+                        content.close()
+            except Exception as exc:
+                failure = _download_failure("transfer", exc)
+                if not failure["retryable"]:
+                    seen.add(download_id)
+                failed.append({"filename": filename, **failure})
+                continue
             seen.add(download_id)
-            files.append({"path": saved, "filename": os.path.basename(saved), "bytes": len(resp.content),
+            files.append({"path": saved, "filename": os.path.basename(saved), "bytes": count, "sha256": digest,
+                          "capture_state": "completed", "transfer_state": "completed", "delivery_state": "not_attempted",
+                          "transfer_method": transfer_method,
                           "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
         else:
             pending.append(filename)
-    result = {"success": True, "files": browser.policy.redact_output(files)}
+    result = {"files": browser.policy.redact_output(files), "limits": limits}
     if pending:
-        result["in_progress"] = pending
+        result["in_progress"] = browser.policy.redact_output(pending)
         result["note"] = "Some downloads are still running: call browser_get_downloads again shortly."
     if failed:
-        result["failed"] = failed
+        result["failed"] = browser.policy.redact_output(failed)
+    return result
+
+
+def _collect_tabs(browser, session, tabs, *, automatic=False):
+    """Keep downloads from both windows even when one fails or closes."""
+    # Click completion and explicit polling can race on the same session.
+    # Serialize the check/save/mark operation only within that session.
+    with session.setdefault("download_lock", threading.Lock()):
+        session.setdefault("saved_downloads", set())
+        return _collect_tabs_locked(browser, session, tabs, automatic)
+
+
+def _collect_tabs_locked(browser, session, tabs, automatic):
+    follow = session.setdefault("download_tabs", set())
+    result = {"success": True, "files": []}
+    missing_tab = None
+    for tab in dict.fromkeys(tabs):
+        try:
+            found = _collect_downloads(browser, {**session, "tab_id": tab})
+        except Exception as exc:
+            if (not automatic and tab == session["tab_id"] and isinstance(exc, HTTPError)
+                    and exc.response is not None and exc.response.status_code in (404, 410)):
+                missing_tab = exc
+            found = {"files": [], "failed": [_download_failure("listing", exc)]}
+        if found.get("limits"):
+            result["limits"] = found["limits"]
+        if found.get("in_progress") or any(entry.get("retryable") for entry in found.get("failed", [])):
+            follow.add(tab)
+        elif found["files"] or found.get("failed"):
+            follow.discard(tab)
+        if found.get("in_progress"):
+            result.setdefault("in_progress", []).extend(found["in_progress"])
+            result["note"] = found["note"]
+        for key in ("files", "failed"):
+            if found.get(key):
+                result.setdefault(key, []).extend(dict(entry, tab_id=tab) for entry in found[key])
+    if result.get("failed") and not result["files"] and not result.get("in_progress"):
+        if missing_tab is not None and len(result["failed"]) == 1:
+            raise missing_tab  # preserve Camofox's normal tab resynchronization
+        result.update(success=False, error=result["failed"][0]["error"])
     return result
 
 
@@ -263,12 +480,16 @@ def handle_get_downloads(args, **kwargs):
     def body(session):
         if current_pdf:
             client.post(client.tab_path(session, "fetch-current-resource"), {"userId": session["user_id"]})
-        result = _collect_downloads(browser, session)
+        tabs = [session["tab_id"]]
+        if not current_pdf:
+            tabs.extend(session.get("download_tabs", set()) & session.get("known_tabs", set()))
+        result = _collect_tabs(browser, session, tabs)
         if not (result["files"] or result.get("in_progress") or result.get("failed")):
-            result["note"] = ("No new download on this tab. Click the download link or button first, or pass "
-                              "current_pdf=true when the PDF is displayed in the tab.")
+            result["note"] = ("No new download. Check the preceding action's downloads.files before clicking again. "
+                              "Use current_pdf=true only for a PDF displayed in the tab.")
         return browser._dumps(result)
 
+    body.collects_downloads = True
     return browser._with_tab(kwargs.get("task_id"), body, read_only=not current_pdf)
 
 
@@ -301,11 +522,14 @@ def _follow_new_window(client, session):
     except Exception:
         return None
     known, session["known_tabs"] = session.get("known_tabs"), {t["tabId"] for t in tabs}
+    if "download_tabs" in session:
+        session["download_tabs"].intersection_update(session["known_tabs"])
     new = [t for t in tabs if known is not None and t["tabId"] not in known and t["tabId"] != session["tab_id"]]
     if not new:
         return None
     tab, previous = new[-1], session["tab_id"]
     session["tab_id"] = tab["tabId"]
+    session["window_needs_snapshot"] = True
     return {"tab_id": tab["tabId"], "url": tab.get("url", ""), "title": tab.get("title", ""),
             "previous_tab_id": previous,
             "note": "A new window opened and is now the current tab. Call browser_snapshot before clicking; "
@@ -320,18 +544,39 @@ def _install_window_follow(browser) -> None:
     if original is None or getattr(original, "follows_windows", False):
         return
 
+    fetch = getattr(browser, "_fetch_snapshot", None)
+    if fetch is not None:
+        def fetch_snapshot(session, offset=0):
+            tab = session["tab_id"]
+            snapshot = fetch(session, offset)
+            if snapshot["snapshot"] and session["tab_id"] == tab:
+                session.pop("window_needs_snapshot", None)
+            return snapshot
+        browser._fetch_snapshot = fetch_snapshot
+
     def run_on_tab(session, body, *, read_only=False):
         opened = _follow_new_window(browser.client, session)  # since the last call: late popup, or opened by hand
+        if session.get("window_needs_snapshot") and not read_only:
+            # A reference or selector prepared on the opener may also match an ad.
+            refusal = {"success": False, "error": "Window changed. Nothing was sent. "
+                       "Call browser_snapshot on the intended tab before acting."}
+            if opened:
+                refusal["new_window"] = opened
+            return browser._dumps(refusal)
         out = original(session, body, read_only=read_only)
         opened = _follow_new_window(browser.client, session) or opened  # opened by this very action
         downloads = None
-        if not read_only:  # a click may have started a download: save it now, no second tool to think of
-            try:
-                downloads = _collect_downloads(browser, session)
-            except Exception:
-                downloads = None
-            if downloads and not (downloads["files"] or downloads.get("in_progress") or downloads.get("failed")):
-                downloads = None
+        if not read_only and not getattr(body, "collects_downloads", False):
+            # A click can start a file on the opener and open a popup at the same time.
+            # Keep the new window available for legitimate sign-ins and PDF viewers.
+            targets = [session["tab_id"]]
+            if opened and opened.get("previous_tab_id"):
+                targets.insert(0, opened["previous_tab_id"])
+                # saveAs may not have published a record yet. Poll the opener as well.
+                session.setdefault("download_tabs", set()).update(targets)
+            found = _collect_tabs(browser, session, targets, automatic=True)
+            if found["files"] or found.get("in_progress") or found.get("failed"):
+                downloads = found
         if not (opened or downloads):
             return out
         try:
@@ -374,6 +619,9 @@ def handle_tabs(args, **kwargs):
             data = client.create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
             session["tab_id"] = data.get("tabId")
             session["known_tabs"] = {t["tabId"] for t in _session_tabs(client, session)}
+            if data.get("download") is True:
+                return browser._dumps({"success": True, "tab_id": session["tab_id"], "download": True,
+                                       "note": "Download started. Call browser_get_downloads on this tab."})
             return browser._dumps({"success": True, "tab_id": session["tab_id"], "url": data.get("url") or url,
                                    "note": "The new tab is current; the other windows stay open."})
         tabs = _session_tabs(client, session)
@@ -459,10 +707,13 @@ BROWSER_EXTRACT = {
 
 BROWSER_WAIT = {
     "name": "browser_wait",
-    "description": "Wait until the current page has finished loading (network quiet), optionally closing the cookie/consent banner, then return a fresh snapshot. Use it once after an action that loads slowly, instead of calling browser_snapshot again and again.",
+    "description": "Wait for a selector to reach a state, or for the page to settle if no selector is given. Return a fresh snapshot. A selector timeout leaves the tab open.",
     "parameters": {
         "type": "object",
         "properties": {
+            "selector": {"type": "string", "description": "Optional CSS or Playwright selector (Camofox Browser 1.20+)."},
+            "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"],
+                      "description": "State of the selector to wait for. Default visible."},
             "timeout_s": {"type": "integer", "description": "Maximum wait in seconds. Default 10, at most 60."},
             "dismiss_consent": {"type": "boolean", "description": "Also accept/close a cookie consent banner. Default false."},
         },
@@ -708,13 +959,29 @@ def handle_wait(args, **kwargs):
     timeout_s = _int(args.get("timeout_s"), 10, 1, 60)
     dismiss = str(args.get("dismiss_consent")).lower() == "true"
 
+    selector, state = args.get("selector"), args.get("state", "visible")
+    if selector is not None and (not isinstance(selector, str) or not selector.strip()):
+        return browser._fail("Give a non-empty selector.")
+    if state not in ("visible", "hidden", "attached", "detached") or ("state" in args and not selector):
+        return browser._fail("Give a selector and a valid state.")
+
     def body(session):
-        data = browser.client.post(browser.client.tab_path(session, "wait"),
-                                   {"userId": session["user_id"], "timeout": timeout_s * 1000, "dismissConsent": dismiss},
-                                   timeout=timeout_s + 15)
-        snapshot, count = browser._fetch_snapshot(session)
-        return browser._dumps({"success": True, "ready": bool(data.get("ready")), "snapshot": snapshot,
-                               "element_count": count})
+        params = {"userId": session["user_id"], "timeout": timeout_s * 1000, "dismissConsent": dismiss}
+        if selector:
+            params.update(selector=selector, state=state)
+        try:
+            data = browser.client.post(browser.client.tab_path(session, "wait"), params, timeout=timeout_s + 15)
+        except HTTPError as exc:
+            if selector and exc.response is not None and exc.response.status_code == 408:
+                detail = exc.response.json()
+                if detail.get("code") == "selector_timeout" and detail.get("tabKept") is True:
+                    return browser._dumps({"success": False, "ready": False, "tab_kept": True,
+                                           "error": "Selector timed out. Inspect the tab before acting."})
+            raise
+        if selector and (data.get("selector") != selector or data.get("state") != state):
+            return browser._fail("The server did not confirm the requested selector. Requires Camofox Browser 1.20+.")
+
+        return browser._dumps({"success": True, "ready": bool(data.get("ready")), **browser._fetch_snapshot(session)})
 
     return browser._with_tab(kwargs.get("task_id"), body, read_only=not dismiss)
 
@@ -761,6 +1028,62 @@ def handle_youtube_transcript(args, **kwargs):
         return browser._fail(f"Transcript failed: {e}")
 
 
+def _http_login(vault, handle, url, task_id) -> dict:
+    """Send the saved login to ``url`` through browser_vault's own guards: exact origin, pinned tab,
+    redaction, secret-only transport."""
+    from agent.redact import register_vault_redaction_value
+    from agent.vault_backends import UnlockRequired, backend_for_handle
+
+    backend = backend_for_handle(handle)
+    try:
+        meta = backend.get_meta(handle) if backend is not None else None
+        if meta is None or meta.kind != "login":
+            return {"success": False, "error": "No saved login under this handle; see browser_vault action=list."}
+        page = vault._bound_page_origin(task_id, meta, "login")
+        if isinstance(page, dict):
+            return page
+        with backend.fill_context(), vault._pinned_page_session(task_id, page) as moved:
+            refusal = moved or vault.snapshot_refusal(backend, handle, meta, page.origin)
+            if refusal is not None:
+                return refusal
+            password = backend.resolve_password(handle)
+            register_vault_redaction_value(password)
+            answer = vault._eval_js_secret(task_id, _HTTP_LOGIN_JS % {
+                "url": json.dumps(url), "origin": json.dumps(page.origin),
+                "user": json.dumps(str(meta.identifier or "")), "password": json.dumps(password)})
+    except UnlockRequired:
+        return {"success": False, "error_type": "unlock_required",
+                "error": f"{backend.display_name} is locked; call browser_vault action=unlock."}
+    if not answer.get("success"):
+        return answer
+    seen = answer.get("result") or {}
+    if seen.get("moved"):
+        return {"success": False, "error": "Nothing sent: 'url' must be on the same site as the current page."}
+    if seen.get("before") != 401:
+        return {"success": False, "error": f"Nothing sent: this page answered {seen.get('before')}, not a login "
+                                           "request (401). Already signed in, or the site uses a form."}
+    if seen.get("after") == 401:
+        return {"success": False, "error_type": "login_rejected", "scheme": seen.get("scheme"),
+                "error": "The site rejected the saved login. Do not retry: ask the user to check it."}
+    if not 200 <= (seen.get("after") or 0) < 400:
+        return {"success": False, "error": f"The site answered {seen.get('after')} to the login."}
+    return {"success": True, "url": seen["url"]}
+
+
+def handle_http_login(args, **kwargs):
+    browser = _camofox()
+    if browser is None:
+        return _INACTIVE
+    from tools import browser_vault_tool as vault
+    task_id = kwargs.get("task_id")
+    login = vault.plugin_errors_as_refusal(lambda: json.dumps(_http_login(
+        vault, str(args.get("handle") or ""), str(args.get("url") or ""), task_id or "default")))
+    result = vault._fenced_page_op(task_id, login)
+    if not json.loads(result).get("success"):
+        return result
+    return browser.browser_navigate(json.loads(result)["url"], task_id=task_id)
+
+
 def register(ctx):
     tools = (
         (BROWSER_UPLOAD_FILE, handle_upload_file, check_upload_available, "📎"),
@@ -774,6 +1097,7 @@ def register(ctx):
         (BROWSER_WAIT, handle_wait, check_downloads_available, "⏳"),
         (BROWSER_SEARCH, handle_search, check_downloads_available, "🔎"),
         (BROWSER_YOUTUBE_TRANSCRIPT, handle_youtube_transcript, check_downloads_available, "📺"),
+        (BROWSER_HTTP_LOGIN, handle_http_login, check_downloads_available, "🔑"),
     )
     for schema, handler, check, emoji in tools:
         if registry.get_entry(schema["name"]) is None:
