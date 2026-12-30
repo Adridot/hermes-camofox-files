@@ -100,8 +100,13 @@ class Browser:
             if not known and len(ids) == 1:  # first look: the only window is the one the camofox plugin opened
                 self.home, new = ids[0], []
             elif landed is not None:
-                same = [tab["tabId"] for tab in tabs if tab.get("url") == landed]
-                self.home = new.pop(0)["tabId"] if new else same[0] if len(same) == 1 else ""
+                same = [tab for tab in new or tabs if tab.get("url") == landed]
+                if new:
+                    # On a cold server the camofox plugin asks twice, and both requests open the page: it drives the last.
+                    own = same[-1] if same else new[0]
+                    self.home, new = own["tabId"], [tab for tab in new if tab is not own and tab not in same]
+                elif len(same) == 1:
+                    self.home = same[0]["tabId"]
         if landed is not None and self.home:
             self.current, self.unread = self.home, False  # the reply carries a snapshot
         if not ids:

@@ -212,6 +212,18 @@ def test_a_failed_first_navigation_is_not_a_new_window(agent):
     assert agent.do("browser_vision", {"question": "?"})["success"]
 
 
+def test_a_cold_server_opening_the_page_twice_is_not_a_new_window(agent):
+    module.browsers._open.clear()
+    agent.server.tabs.clear()
+
+    def effect():
+        agent.server.open("orphan", "https://shop.example/")
+        agent.server.open("driven", "https://shop.example/")
+        agent.server.open("ad", "https://ads.example/")
+    result = agent.do("browser_navigate", {"url": "https://shop.example/"}, effect=effect)
+    assert result["new_window"]["tab_id"] == "ad" and result["new_window"]["previous_tab_id"] == "driven"
+
+
 def test_listing_windows_never_waits_for_the_command_timeout(agent, monkeypatch):
     waits, request = [], agent.server.request
     monkeypatch.setattr(requests, "request", lambda method, url, **kw: (
