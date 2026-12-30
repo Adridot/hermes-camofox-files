@@ -1,7 +1,7 @@
 # camofox-files
 
 File upload and download for the [Camofox](https://github.com/NousResearch/hermes-official-plugins/tree/main/camofox)
-browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these tools to the `camofox` toolset:
+browser plugin of Hermes Agent, plus popup and tab handling and cheaper ways to read a page. It adds these tools to the `camofox` toolset:
 
 - **`browser_upload_file(path, ref?)`** attaches a file to the file input of the current page, or to the
   picker the element `ref` opens. Submit the form with `browser_click` as usual.
@@ -32,11 +32,6 @@ browser plugin of Hermes Agent, plus cheaper ways to read a page. It adds these 
   acting as a button, an `<a>` without `href`, a calendar arrow. It looks the element up first, so nothing is
   clicked when it is missing, ambiguous (the candidates are listed, `nth` picks one) or covered by a banner.
 
-- **`browser_http_login(handle, url?)`** signs in to a site that uses the browser's own login window (HTTP Basic
-  or Digest), which Camofox cancels and `browser_vault fill` cannot see. It sends a login saved in the vault from
-  inside the page, only on the exact origin it was saved for, then opens the page; Firefox keeps the login until
-  the browser restarts. The password goes through `browser_vault`'s own secret path and is never returned.
-
 Reading tools, for routes of camofox-browser the official plugin does not call. Each answers with far fewer
 tokens than a full `browser_snapshot`:
 
@@ -49,11 +44,6 @@ tokens than a full `browser_snapshot`:
 - **`browser_wait(selector?, state?, timeout_s?, dismiss_consent?)`** waits for the page to settle or for a
   selector to become visible, hidden, attached or detached on 1.20+. A timeout leaves the tab available.
   When a navigation starts a direct download, use `browser_get_downloads` on that tab to collect it.
-- **`browser_search(site, query)`**: opens a site's search results (Google, YouTube, Reddit JSON, Wikipedia,
-  Amazon...), the server's search macros with Wikipedia and Amazon in French.
-- **`browser_youtube_transcript(url, language?)`**: a video's captions as timestamped text, through the
-  server's YouTube plugin (yt-dlp). Tries the language asked, then English.
-
 The file tools use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
 `/tabs/<id>/fetch-current-resource` (camofox-browser 1.19.0 or later), on the same tab and session as the
 other `browser_*` tools. They were proposed for the official plugin
@@ -90,6 +80,8 @@ browser:
 
 `browser_upload_file` is offered only once `uploads_dir` is set.
 
+A download larger than 1 GiB is refused; `CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES` changes that limit.
+
 ## What it reads and writes
 
 - **Network:** only the Camofox server at `CAMOFOX_URL`, through the camofox plugin's own client
@@ -101,10 +93,12 @@ browser:
 - **Writes:** a copy of each uploaded cache file in `uploads_dir/hermes-upload-<id>/`, removed after
   24 hours (the page may read the file only when the form is sent); downloads in `cache/documents`, never
   overwriting an existing file, with unsafe characters in the server-given filename replaced.
-- **Vault:** `browser_http_login` alone resolves a saved login, through the internal guards of core's
-  `browser_vault` (origin check, pinned tab, redaction, loopback or HTTPS transport).
 - **Coupling:** the tools run on the camofox plugin's tab session through its internal helpers (tested
-  with camofox 1.2.5; 1.2.4 or later is required, earlier versions return snapshots in another form). If the camofox plugin is missing or inactive, the tools report it and do nothing. If
+  with camofox 1.2.5; 1.2.4 or later is required, earlier versions return snapshots in another form). To follow
+  popups and return the file a click downloaded, it wraps three functions of that plugin in memory:
+  `_run_on_tab`, `_fetch_snapshot` and `browser_scroll`. This changes the official `browser_*` tools while it
+  is enabled: results can carry `new_window` and `downloads`, and an action is refused after a window change
+  until `browser_snapshot` has run. Nothing in Hermes core is touched. If the camofox plugin is missing or inactive, the tools report it and do nothing. If
   a future camofox release registers tools with the same names, this plugin stands down.
 
 ## Tests

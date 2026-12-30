@@ -1,8 +1,7 @@
 """File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
 windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
-links, actionables, tables, extraction, waiting, site searches and YouTube captions. Snapshots over the
-server's 80 000-char page are fetched whole. browser_click_css clicks what the snapshot gives no ref to;
-browser_http_login answers the browser's own login window (HTTP Basic, Digest) from the vault.
+links, actionables, tables, extraction and waiting. browser_click_css clicks what the snapshot gives no
+ref to.
 
 The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
 and stand down if a camofox release ever registers tools of the same name."""
@@ -62,38 +61,6 @@ BROWSER_GET_DOWNLOADS = {
         "required": [],
     },
 }
-
-
-BROWSER_HTTP_LOGIN = {
-    "name": "browser_http_login",
-    "description": "Sign in to a site that asks for its login in the browser's own small window (HTTP Basic or Digest) instead of a form on the page. Sign: clicking the login link shows \"Accès refusé\", \"401\" or \"Unauthorized\" at once, and browser_vault fill finds no login field. Uses a saved login from browser_vault action=list; the password never enters the conversation. Opens the page once accepted, and the site stays signed in. One attempt per call: never retry rejected codes. Requires browser_navigate on that site first.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "handle": {"type": "string", "description": "The saved login's handle, from browser_vault action=list"},
-            "url": {"type": "string", "description": "Address of the protected page, on the same site (default: the current page)"},
-        },
-        "required": ["handle"],
-    },
-}
-
-# Firefox answers a request that carries a login from it, then keeps the login for later pages, and Camofox
-# cancels its own login window. Synchronous on purpose: vault scripts must not return a promise.
-_HTTP_LOGIN_JS = """(() => {
-  const url = new URL(%(url)s, location.href);
-  if (location.origin !== %(origin)s || url.origin !== location.origin) return {__proto__: null, moved: true};
-  const get = (...login) => {
-    const x = new XMLHttpRequest();
-    x.open("GET", url.href, false, ...login);
-    x.send();
-    return x;
-  };
-  const first = get();
-  const out = {__proto__: null, url: url.href, before: first.status,
-               scheme: (first.getResponseHeader("www-authenticate") || "").split(" ")[0]};
-  if (first.status === 401) out.after = get(%(user)s, %(password)s).status;
-  return out;
-})()"""
 
 
 def _camofox():
@@ -212,54 +179,6 @@ def _save_download_stream(filename, chunks, metadata=None):
     raise FileExistsError(f"Could not pick a free name for {name}")
 
 
-_SERVER_TAIL_CHARS = 5000  # ponytail: camofox-browser lib/snapshot.js SNAPSHOT_TAIL_CHARS; the length check below catches a change
-_MAX_SNAPSHOT_PAGES = 40
-
-
-def _whole_snapshot(get_page) -> dict:
-    """The server cuts a snapshot over 80 000 chars into pages (offset / nextOffset), each followed by the
-    page's last 5 000 chars. Fetch every page and rebuild the whole tree, so the stored full snapshot,
-    browser_get_images and the refs past the first page are not lost. Falls back to the first page.
-    The server counts UTF-16 code units (an emoji is two), hence the bytes: two per unit."""
-    first = get_page(0)
-    if not first.get("truncated") or not first.get("hasMore"):
-        return first
-    total, data, tree = 2 * int(first.get("totalChars") or 0), first, b""
-    for _ in range(_MAX_SNAPSHOT_PAGES):
-        raw = (data.get("snapshot") or "").encode("utf-16-le", "surrogatepass")
-        if not data.get("hasMore"):
-            tree += raw[:max(len(raw) - 2 * _SERVER_TAIL_CHARS - 2, 0)]
-            missing = total - len(tree)
-            if missing > 0:
-                tree += raw[-missing:]
-            break
-        end = int(data["nextOffset"])
-        tree += raw[:2 * end - len(tree)]
-        data = get_page(end)
-    if len(tree) != total:
-        return first
-    return {**first, "snapshot": tree.decode("utf-16-le", "replace"), "truncated": False, "hasMore": False,
-            "nextOffset": None}
-
-
-def _install_whole_snapshot(browser) -> None:
-    """Wrap the camofox plugin's ``_snapshot_data`` (every snapshot read goes through it). Done once."""
-    original = getattr(browser, "_snapshot_data", None)
-    if original is None or getattr(original, "whole", False):
-        return
-
-    def snapshot_data(session, offset=0):
-        if offset:  # the camofox plugin reading on from its own next_offset
-            return original(session, offset)
-        try:
-            return _whole_snapshot(lambda start: original(session, start))
-        except Exception:
-            return original(session)
-
-    snapshot_data.whole = True
-    browser._snapshot_data = snapshot_data
-
-
 def check_upload_available() -> bool:
     browser = _camofox()
     return bool(browser and browser.check_camofox_configured() and _uploads_dirs(browser.client)[0])
@@ -267,10 +186,7 @@ def check_upload_available() -> bool:
 
 def check_downloads_available() -> bool:
     browser = _camofox()
-    if not (browser and browser.check_camofox_configured()):
-        return False
-    _install_whole_snapshot(browser)  # checked when the tool list is built, once camofox has loaded
-    return True
+    return bool(browser and browser.check_camofox_configured())
 
 
 def handle_upload_file(args, **kwargs):
@@ -391,8 +307,7 @@ def _collect_downloads(browser, session, automatic=False) -> dict:
             seen.add(download_id)
             entry = {"filename": filename, "error": str(item.get("failure") or "failed"),
                      "stage": "capture", "capture_state": "failed", "retryable": False}
-            # blob: downloads (file built by the page) need the local camofox-browser fix of 11/12/2026, which saves
-            # them like any download; without it they fail with "Permission denied to access property constructor".
+            # blob: downloads (a file built by the page) always fail before camofox-browser 1.20.0.
             entry["hint"] = ("Do not retry with JavaScript or a screenshot. Click the download link again once; if it still "
                              "fails, look for a direct link or an e-mail copy of the file, then tell the user what failed.")
             failed.append(entry)
@@ -620,7 +535,6 @@ def check_tabs_available() -> bool:
     if not (browser and browser.check_camofox_configured()):
         return False
     _install_window_follow(browser)  # checked when the tool list is built, once camofox has loaded
-    _install_whole_snapshot(browser)
     return True
 
 
@@ -744,50 +658,6 @@ BROWSER_WAIT = {
         "required": [],
     },
 }
-
-_SEARCH_URLS = {
-    "google": "https://www.google.com/search?q={}",
-    "youtube": "https://www.youtube.com/results?search_query={}",
-    "reddit": "https://www.reddit.com/search.json?q={}&limit=25",
-    "reddit_subreddit": "https://www.reddit.com/r/{}.json?limit=25",
-    "wikipedia": "https://fr.wikipedia.org/wiki/Special:Search?search={}",
-    "amazon": "https://www.amazon.fr/s?k={}",
-    "twitter": "https://twitter.com/search?q={}",
-    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={}",
-    "instagram": "https://www.instagram.com/explore/tags/{}",
-    "tiktok": "https://www.tiktok.com/search?q={}",
-    "spotify": "https://open.spotify.com/search/{}",
-    "twitch": "https://www.twitch.tv/search?term={}",
-    "yelp": "https://www.yelp.com/search?find_desc={}",
-    "netflix": "https://www.netflix.com/search?q={}",
-}  # ponytail: copy of camofox-browser lib/macros.js (Wikipedia and Amazon in French); check it on a server upgrade
-
-BROWSER_SEARCH = {
-    "name": "browser_search",
-    "description": "Search a site in the Camofox browser and return the results page (like browser_navigate). For an ordinary web search, prefer the web search tool, which is cheaper; use this for sites that block it or need the browser (Google results as a person sees them, YouTube, Reddit, Amazon, LinkedIn...). reddit and reddit_subreddit return Reddit's JSON (compact). For reddit_subreddit, 'query' is the subreddit name.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "site": {"type": "string", "enum": sorted(_SEARCH_URLS)},
-            "query": {"type": "string"},
-        },
-        "required": ["site", "query"],
-    },
-}
-
-BROWSER_YOUTUBE_TRANSCRIPT = {
-    "name": "browser_youtube_transcript",
-    "description": "Get the captions of a YouTube video as timestamped text, without opening the browser or downloading audio. Tries the requested language, then English. Use it to know what a video says before (or instead of) watching it.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "url": {"type": "string", "description": "youtube.com/watch, youtu.be, shorts or embed URL."},
-            "language": {"type": "string", "description": "Caption language code. Default 'fr'."},
-        },
-        "required": ["url"],
-    },
-}
-
 
 BROWSER_CLICK_CSS = {
     "name": "browser_click_css",
@@ -1010,104 +880,6 @@ def handle_wait(args, **kwargs):
     return browser._with_tab(kwargs.get("task_id"), body, read_only=not dismiss)
 
 
-def handle_search(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    site, query = str(args.get("site") or ""), str(args.get("query") or "").strip()
-    if site not in _SEARCH_URLS or not query:
-        return browser._fail(f"Give a query and one of these sites: {', '.join(sorted(_SEARCH_URLS))}.")
-    return browser.browser_navigate(_SEARCH_URLS[site].format(quote(query, safe="")), task_id=kwargs.get("task_id"))
-
-
-def handle_youtube_transcript(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    url, language = str(args.get("url") or "").strip(), str(args.get("language") or "fr").strip()
-    if not url:
-        return browser._fail("A YouTube URL is required.")
-    try:
-        fallback = None
-        for lang in dict.fromkeys([language, "en"]):
-            data = browser.client.post("/youtube/transcript", {"url": url, "languages": [lang]}, timeout=180)
-            if data.get("status") != "ok" or not data.get("transcript"):
-                continue
-            # ponytail: no title = the server fell back to reading the page, which may return any caption track
-            # under the requested language code; trust it only when yt-dlp found nothing in either language
-            if data.get("video_title"):
-                break
-            fallback = fallback or data
-        else:
-            data = fallback
-        if not data:
-            return browser._fail("No captions for this video.")
-        transcript = browser.policy.truncate_snapshot(browser.policy.redact_text(data["transcript"]), max_chars=30000)
-        result = {"success": True, "title": data.get("video_title", ""), "video_id": data.get("video_id"),
-                  "language": data.get("language") if data.get("video_title") else "unknown", "transcript": transcript}
-        if not data.get("video_title"):
-            result["note"] = "Captions read from the page: their language may differ from the one asked."
-        return browser._dumps(result)
-    except Exception as e:
-        return browser._fail(f"Transcript failed: {e}")
-
-
-def _http_login(vault, handle, url, task_id) -> dict:
-    """Send the saved login to ``url`` through browser_vault's own guards: exact origin, pinned tab,
-    redaction, secret-only transport."""
-    from agent.redact import register_vault_redaction_value
-    from agent.vault_backends import UnlockRequired, backend_for_handle
-
-    backend = backend_for_handle(handle)
-    try:
-        meta = backend.get_meta(handle) if backend is not None else None
-        if meta is None or meta.kind != "login":
-            return {"success": False, "error": "No saved login under this handle; see browser_vault action=list."}
-        page = vault._bound_page_origin(task_id, meta, "login")
-        if isinstance(page, dict):
-            return page
-        with backend.fill_context(), vault._pinned_page_session(task_id, page) as moved:
-            refusal = moved or vault.snapshot_refusal(backend, handle, meta, page.origin)
-            if refusal is not None:
-                return refusal
-            password = backend.resolve_password(handle)
-            register_vault_redaction_value(password)
-            answer = vault._eval_js_secret(task_id, _HTTP_LOGIN_JS % {
-                "url": json.dumps(url), "origin": json.dumps(page.origin),
-                "user": json.dumps(str(meta.identifier or "")), "password": json.dumps(password)})
-    except UnlockRequired:
-        return {"success": False, "error_type": "unlock_required",
-                "error": f"{backend.display_name} is locked; call browser_vault action=unlock."}
-    if not answer.get("success"):
-        return answer
-    seen = answer.get("result") or {}
-    if seen.get("moved"):
-        return {"success": False, "error": "Nothing sent: 'url' must be on the same site as the current page."}
-    if seen.get("before") != 401:
-        return {"success": False, "error": f"Nothing sent: this page answered {seen.get('before')}, not a login "
-                                           "request (401). Already signed in, or the site uses a form."}
-    if seen.get("after") == 401:
-        return {"success": False, "error_type": "login_rejected", "scheme": seen.get("scheme"),
-                "error": "The site rejected the saved login. Do not retry: ask the user to check it."}
-    if not 200 <= (seen.get("after") or 0) < 400:
-        return {"success": False, "error": f"The site answered {seen.get('after')} to the login."}
-    return {"success": True, "url": seen["url"]}
-
-
-def handle_http_login(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    from tools import browser_vault_tool as vault
-    task_id = kwargs.get("task_id")
-    login = vault.plugin_errors_as_refusal(lambda: json.dumps(_http_login(
-        vault, str(args.get("handle") or ""), str(args.get("url") or ""), task_id or "default")))
-    result = vault._fenced_page_op(task_id, login)
-    if not json.loads(result).get("success"):
-        return result
-    return browser.browser_navigate(json.loads(result)["url"], task_id=task_id)
-
-
 def register(ctx):
     tools = (
         (BROWSER_UPLOAD_FILE, handle_upload_file, check_upload_available, "📎"),
@@ -1119,9 +891,6 @@ def register(ctx):
         (BROWSER_TABLE_ROWS, handle_table_rows, check_downloads_available, "📊"),
         (BROWSER_EXTRACT, handle_extract, check_downloads_available, "🧲"),
         (BROWSER_WAIT, handle_wait, check_downloads_available, "⏳"),
-        (BROWSER_SEARCH, handle_search, check_downloads_available, "🔎"),
-        (BROWSER_YOUTUBE_TRANSCRIPT, handle_youtube_transcript, check_downloads_available, "📺"),
-        (BROWSER_HTTP_LOGIN, handle_http_login, check_downloads_available, "🔑"),
     )
     for schema, handler, check, emoji in tools:
         if registry.get_entry(schema["name"]) is None:

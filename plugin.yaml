@@ -1,7 +1,7 @@
 name: camofox-files
 label: Camofox files
 kind: standalone
-version: 0.4.1
+version: 0.5.0
 author: Adrien Didot
 homepage: https://github.com/Adridot/hermes-camofox-files
 requires_hermes: ">=0.23.6"
@@ -13,9 +13,8 @@ description: >
   downloaded (or the PDF it displays) into cache/documents. Popups and new windows (a chat, a message,
   a sign-in) become the current tab, and browser_tabs lists, switches, opens and closes windows.
   Cheaper reads than a full snapshot: browser_links, browser_actionables, browser_table_rows,
-  browser_extract, browser_wait, browser_search (site searches) and browser_youtube_transcript.
+  browser_extract and browser_wait.
   browser_click_css clicks a visible element that has no ref (a div acting as a button).
-  browser_http_login signs in, from the vault, where a site uses the browser's own login window.
   Needs the official camofox plugin.
 provides_tools:
   - browser_upload_file
@@ -27,6 +26,3 @@ provides_tools:
   - browser_table_rows
   - browser_extract
   - browser_wait
-  - browser_search
-  - browser_youtube_transcript
-  - browser_http_login
