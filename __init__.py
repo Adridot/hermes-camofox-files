@@ -6,7 +6,7 @@ opened for the task, and one tool_execution middleware completes the official br
 import functools
 import json
 from typing import Annotated, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from pydantic import Field
@@ -40,9 +40,9 @@ def can_upload(services: Services) -> bool:
 
 def _explain(services: Services, exc: Exception) -> str:
     if isinstance(exc, Refused):
-        return str(exc)
+        return services.redaction.redact(str(exc))  # may quote the page
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status in (404, 410):
+    if status == 410 or (status == 404 and "Tab not found" in str(exc)):
         return _TAB_GONE
     if status is None and isinstance(exc, requests.RequestException):
         return f"The Camofox server did not answer ({type(exc).__name__})."
@@ -108,7 +108,7 @@ def follow_windows(ctx: middleware.MiddlewareContext, event: middleware.ToolExec
     try:
         if browser is None:  # the first navigation has just opened the tab
             browser = browsers.find(services, event.task_id)
-            if browser is not None:
+            if browser is not None and done:
                 browser.known = set()
         if browser is not None:
             landed = str(result.get("url") or "") if name == "browser_navigate" and done else None
@@ -146,23 +146,79 @@ def _answer(result: dict, **extra) -> middleware.Return:
 
 # ---- Files ----
 
+# The server always fills the first file input of the page, whatever the ref. To reach another one, it is given a
+# temporary input placed first, whose file is then moved to the chosen field, with the events a user's choice sends.
+_FILE_FIELDS_JS = """((step, nth) => {
+  const roots = [document], mark = 'data-hermes-upload', chosen = 'data-hermes-field';
+  for (const r of roots) for (const e of r.querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
+  const all = roots.flatMap(r => [...r.querySelectorAll('input[type="file"]')]);
+  const temporary = all.filter(e => e.hasAttribute(mark));
+  const fields = all.filter(e => !e.hasAttribute(mark));
+  const name = (e) => [[...(e.labels || [])].map(l => l.innerText).join(' '), e.getAttribute('aria-label'), e.name, e.id]
+    .map(t => (t || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | ').slice(0, 120) || 'unnamed';
+  if (step === 'list') return {fields: fields.map((e, i) =>
+    ({nth: i + 1, field: name(e), accept: e.accept, attached: [...e.files].map(f => f.name)}))};
+  if (step === 'prepare') {
+    temporary.forEach(e => e.remove());
+    fields.forEach(e => e.removeAttribute(chosen));
+    fields[nth - 1].setAttribute(chosen, '');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.hidden = true;
+    input.setAttribute(mark, '');
+    for (const type of ['input', 'change']) input.addEventListener(type, e => e.stopPropagation());
+    document.documentElement.prepend(input);
+    return {};
+  }
+  const target = fields.find(e => e.hasAttribute(chosen)), files = temporary[0] && temporary[0].files;
+  const done = Boolean(target && files && files.length);
+  if (done) target.files = files;
+  temporary.forEach(e => e.remove());
+  fields.forEach(e => e.removeAttribute(chosen));
+  if (!done) return {};
+  for (const type of ['input', 'change']) target.dispatchEvent(new Event(type, {bubbles: true, composed: true}));
+  return {attached: name(target)};
+})"""
+
+
 @_tool(can_upload, "📎")
 def browser_upload_file(
     call: ToolCall,
     path: Annotated[str, Field(description="File to attach, under the Hermes cache (e.g. cache/documents, "
                                            "cache/images) or this plugin's uploads folder.")],
-    ref: Annotated[str, Field(description="Optional ref of the file input, or of the button that opens the file "
-                                          "picker. Default: the page's file input.")] = "",
+    ref: Annotated[str, Field(description="Ref of the button that opens the file picker, when the page has no file "
+                                          "field yet.")] = "",
+    nth: Annotated[int, Field(ge=0, description="Which file field to fill when the page has several, 1 = the first.")] = 0,
 ):
-    """Attach a local file to a form on the current page (a document, a photo). It does not send the form: submit it
-    with browser_click as usual, under the same approval rules. Requires browser_navigate first."""
+    """Attach a local file to a form on the current page (a document, a photo). Several file fields: they are listed,
+    call again with nth. It does not send the form: submit it with browser_click as usual, under the same approval
+    rules. Requires browser_navigate first."""
+    browser = _browser(call)
+
+    def fields(step: str) -> dict:
+        return browser.post("evaluate", {"expression": f"{_FILE_FIELDS_JS}({json.dumps(step)}, {nth})"}).get("result") or {}
+
+    found = fields("list").get("fields") or []
+    if nth > len(found) or (len(found) > 1 and not nth):
+        return {"success": False, "error": f"Nothing attached: file fields on the page: {len(found)}. "
+                                           f"Call again {'with the nth of the one to fill' if found else 'without nth'}.",
+                "fields": found}
     body = {"path": files.stage_upload(call.services, path)}
     if ref:
         body["ref"] = ref.lstrip("@")
-    data = _browser(call).post("upload", body)
+    several, moved = len(found) > 1, {}
+    if several:
+        fields("prepare")
+    try:
+        data = browser.post("upload", body)
+    finally:
+        if several:
+            moved = fields("move")
     if data.get("ok") is False or data.get("success") is False:
         raise Refused(data.get("error") or "Camofox could not attach the file.")
-    return {"uploaded": path.rsplit("/", 1)[-1], "via": data.get("via", "")}
+    if several and not moved.get("attached"):
+        raise Refused("The page changed while the file was being attached. Check it with browser_snapshot, then retry.")
+    return {"uploaded": path.rsplit("/", 1)[-1], "via": data.get("via", ""), **({"field": moved["attached"]} if several else {})}
 
 
 @_tool(emoji="📥")
@@ -265,7 +321,9 @@ def browser_actionables(call: ToolCall, limit: Annotated[int, Field(ge=1, le=200
     """List only what can be clicked or filled on the current page (links, buttons, menus, text inputs), each with its
     ref for browser_click / browser_type. Lighter than browser_snapshot when you just need to pick the next action;
     use browser_snapshot to read the page text. Requires browser_navigate first."""
-    data = _browser(call).get("actionables", limit=limit)
+    browser = _browser(call)
+    browser.get("snapshot")  # the server lists the refs of its latest snapshot: none in a window just opened
+    data = browser.get("actionables", limit=limit)
 
     def keep(item: dict, names: dict) -> dict:
         return {key: item.get(source) for key, source in names.items() if item.get(source)}
@@ -295,9 +353,13 @@ def browser_table_rows(
         return {"tables": [{"table_id": table.get("tableId"), "headers": table.get("headers") or table.get("columns") or [],
                             "rows": table.get("rowCount"), "first_rows": (table.get("rows") or [])[:3]} for table in tables],
                 "note": "Call again with a table_id to read its rows." if tables else "No data table on this page."}
-    data = browser.get(f"tables/{quote(table_id, safe='')}/rows", offset=offset)
-    if data.get("error"):
-        raise Refused(f"{data['error']}: call browser_table_rows without table_id to list the tables.")
+    try:
+        data = browser.get(f"tables/{quote(table_id, safe='')}/rows", offset=offset)
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404 and "Tab not found" not in str(exc):
+            raise Refused(f"No table {table_id!r} on the page now: call browser_table_rows without table_id to list "
+                          "the tables.") from None
+        raise
     rows, start, total = data.get("rows") or [], data.get("offset", offset), data.get("totalRows") or 0
     result = {"table_id": table_id, "fields": data.get("fields") or [], "total_rows": total, "offset": start, "rows": rows}
     return {**result, "next_offset": start + len(rows)} if rows and total > start + len(rows) else result
@@ -467,6 +529,13 @@ def browser_youtube_transcript(
 ):
     """Get the captions of a YouTube video as timestamped text, without opening the browser or downloading audio. Tries
     the requested language, then English. Use it to know what a video says before (or instead of) watching it."""
+    target = call.services.policy.check_navigation(url)
+    if target.get("error") or not target.get("url"):
+        raise Refused(target.get("error") or "Give a YouTube video URL.")
+    url = target["url"]
+    # The server only looks for "youtu.be/<id>" somewhere in the URL, then may open it as it stands.
+    if not f".{urlsplit(url).hostname}".endswith((".youtube.com", ".youtu.be")):
+        raise Refused("Only youtube.com and youtu.be URLs.")
     server, fallback = Server(call.services), None
     for code in dict.fromkeys([language.strip() or _language(call.services), "en"]):
         data = server.post("/youtube/transcript", {"url": url, "languages": [code]}, 180)
@@ -486,7 +555,7 @@ def browser_youtube_transcript(
               "language": data.get("language") if titled else "unknown", "transcript": text[:_TRANSCRIPT_CHARS]}
     if len(text) > _TRANSCRIPT_CHARS:
         saved, *_ = files.save(call.services, {"filename": f"youtube-{data.get('video_id') or 'video'}.txt"}, [text.encode()])
-        result["full_transcript"] = call.services.policy.cache_path(str(saved))
+        result.update(files.located(call.services, saved, "full_transcript"))
     if not titled:
         result["note"] = "Captions read from the page: their language may differ from the one asked."
     return result

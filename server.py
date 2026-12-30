@@ -79,7 +79,8 @@ class Browser:
         return self.server.post(self.path(suffix), {"userId": self.user, **(body or {})}, timeout)
 
     def tabs(self) -> list[dict]:
-        listed = self.server.get("/tabs", userId=self.user).get("tabs") or []
+        # Asked around every browser_* call: a stuck page must not hold each of them for the whole command timeout.
+        listed = self.server.request("GET", "/tabs", params={"userId": self.user}, timeout=5).json().get("tabs") or []
         return [tab for tab in listed if tab.get("tabId") and tab.get("listItemId") == self.key]
 
     def use(self, tab: str) -> None:
@@ -96,7 +97,9 @@ class Browser:
         new = [tab for tab in tabs if known is not None and tab["tabId"] not in known]
         if self.home not in ids:
             self.home = ""
-            if landed is not None:
+            if not known and len(ids) == 1:  # first look: the only window is the one the camofox plugin opened
+                self.home, new = ids[0], []
+            elif landed is not None:
                 same = [tab["tabId"] for tab in tabs if tab.get("url") == landed]
                 self.home = new.pop(0)["tabId"] if new else same[0] if len(same) == 1 else ""
         if landed is not None and self.home:

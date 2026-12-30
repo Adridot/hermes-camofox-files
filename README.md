@@ -6,8 +6,9 @@ browser plugin of Hermes Agent, plus popup and tab handling and cheaper ways to 
 
 ## Files
 
-- **`browser_upload_file(path, ref?)`** attaches a file to the file input of the current page, or to the
-  picker the element `ref` opens. Submit the form with `browser_click` as usual.
+- **`browser_upload_file(path, ref?, nth?)`** attaches a file to the file field of the current page, or to the
+  picker the element `ref` opens. With several file fields, nothing is attached: they are listed, and `nth` picks one.
+  Submit the form with `browser_click` as usual.
 - **`browser_get_downloads(current_pdf?)`** saves what the browser downloaded into `cache/documents` and returns
   the paths, which the agent can read or send back with `MEDIA:<path>`. A click that starts a download already
   returns it under `downloads`; each file is returned once. `current_pdf: true` first captures the PDF the window
@@ -97,6 +98,8 @@ plugins:
 - **Writes:** a copy of each uploaded cache file in `uploads_dir/hermes-upload-<id>/`, removed by a later upload once it
   is 24 hours old (the page may read the file only when the form is sent); downloads in `cache/documents`, checked
   against the server's size and SHA-256, never overwriting a file, with unsafe characters in their names replaced.
+- **Page scripts:** `browser_click_css` and `browser_upload_file` run a fixed script in the page. It marks the chosen
+  element with a `data-hermes-*` attribute, and choosing among several file fields goes through a temporary hidden one.
 - **Official tools:** a `tool_execution` middleware runs around the `browser_*` tools. It adds `new_window` and `downloads`
   to their results, refuses an action after a window change until `browser_snapshot` has run, and answers them itself
   while a window other than the main one is current. It patches nothing and imports nothing from Hermes or from the

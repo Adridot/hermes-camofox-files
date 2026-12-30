@@ -42,7 +42,10 @@ def _upload_source(services: Services, path: str, uploads_dir: str) -> str:
     for name in _CACHE:
         root = str(services.profile_home / name)
         roots.append(root)
-        seen = services.policy.cache_path(root).rstrip("/")  # what a sandboxed terminal calls it
+        try:
+            seen = services.policy.cache_path(root).rstrip("/")  # what a sandboxed terminal calls it
+        except ValueError:  # this folder is not mounted there
+            continue
         if seen != root and path.startswith(seen + "/"):
             host = root + path[len(seen):]
     host = os.path.realpath(host)
@@ -133,6 +136,15 @@ def save(services: Services, item: dict, chunks) -> tuple[Path, int, str]:
     raise FileExistsError(f"Could not pick a free name for {name}")
 
 
+def located(services: Services, path: Path, key: str = "path") -> dict:
+    """Where the agent finds a saved file. A sandboxed terminal may not have the cache folder mounted: the file is
+    saved all the same, so give its host path and say so."""
+    try:
+        return {key: services.policy.cache_path(str(path))}
+    except ValueError:
+        return {key: str(path), f"{key}_note": "Saved on the Hermes host. The sandboxed terminal cannot read this path."}
+
+
 def _failure(stage: str, exc: Exception) -> dict:
     """The failed step, without request URLs, response text or credentials."""
     status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -185,7 +197,7 @@ def _collect_tab(services: Services, browser: Browser, tab: str, automatic: bool
                 out["failed"].append({"filename": filename, **failure})
                 continue
             saved.add(ident)
-            out["files"].append({"path": services.policy.cache_path(str(path)), "filename": path.name, "bytes": count,
+            out["files"].append({**located(services, path), "filename": path.name, "bytes": count,
                                  "sha256": digest, "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
     return out
 

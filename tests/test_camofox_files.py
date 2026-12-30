@@ -16,7 +16,7 @@ import pytest
 import requests
 
 from hermes_sdk import ToolError, middleware
-from hermes_sdk.testing import FakePolicy, FakeServices, TestHost
+from hermes_sdk.testing import FakePolicy, FakeRedaction, FakeServices, TestHost
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("camofox_files", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
@@ -53,7 +53,7 @@ class Camofox:
     def __init__(self, user, key):
         self.user, self.key = user, key
         self.tabs, self.calls, self.files, self.routes, self.bodies = [], [], {}, {}, {}
-        self.down = False
+        self.down, self.navigates = False, True
 
     def open(self, tab, url="https://shop.example/", key=None):
         self.tabs.append({"tabId": tab, "listItemId": key or self.key, "url": url, "title": tab})
@@ -104,7 +104,7 @@ class Agent:
     """One task: ``do`` runs a tool the way Hermes does, middleware included. The official tools are played by
     ``official``, on the tab the camofox plugin opened."""
 
-    def __init__(self, tmp_path, **settings):
+    def __init__(self, tmp_path, policy=None, **settings):
         self.home = tmp_path / "home"
         (self.home / "cache" / "documents").mkdir(parents=True)
         root = self.home / "browser_auth" / "camofox"
@@ -112,7 +112,9 @@ class Agent:
         self.server, self.main, self.reached = Camofox(user, f"task_{TASK[:16]}"), "main", []
         self.host_settings = HostSettings({"display.language": "de"})
         self.services = FakeServices(settings=settings, secrets={"CAMOFOX_URL": "http://camofox/"},
-                                     profile_home=self.home, host_settings=self.host_settings, tools=self)
+                                     profile_home=self.home, host_settings=self.host_settings, tools=self,
+                                     policy=policy or FakePolicy(blocked_hosts={"blocked.youtube.com"}),
+                                     redaction=FakeRedaction(secrets=["sk-secret"]))
         self.host = TestHost(module.plugin, services=self.services)
 
     def call(self, name, args):  # services.tools
@@ -123,6 +125,8 @@ class Agent:
         if name == "browser_navigate":
             if not self.server.tabs:
                 self.server.open(self.main, args["url"])
+            if not self.server.navigates:
+                return {"success": False, "error": "The page stayed blank."}
             self.server.tabs[0]["url"] = args["url"]
             return {"success": True, "url": args["url"]}
         return {"success": True}
@@ -193,6 +197,29 @@ def test_tabs_of_other_sessions_are_never_touched(agent):
 
 
 # ---- Windows ----
+
+def test_the_only_window_is_the_main_one_after_a_restart(agent):
+    module.browsers._open.clear()
+    assert agent.do("browser_snapshot")["success"] and agent.do("browser_vision", {"question": "?"})["success"]
+    assert [name for name, _ in agent.reached][-2:] == ["browser_snapshot", "browser_vision"]
+
+
+def test_a_failed_first_navigation_is_not_a_new_window(agent):
+    module.browsers._open.clear()
+    agent.server.tabs.clear()
+    agent.server.navigates = False
+    assert "new_window" not in agent.do("browser_navigate", {"url": "https://shop.example/file.zip"})
+    assert agent.do("browser_vision", {"question": "?"})["success"]
+
+
+def test_listing_windows_never_waits_for_the_command_timeout(agent, monkeypatch):
+    waits, request = [], agent.server.request
+    monkeypatch.setattr(requests, "request", lambda method, url, **kw: (
+        waits.append(kw["timeout"]) if url.endswith("/tabs") else None, request(method, url, **kw))[1])
+    agent.host_settings["browser.command_timeout"] = 90
+    agent.do("browser_click", {"ref": "e1"})
+    assert waits == [5, 5]
+
 
 def test_popup_becomes_current_and_official_tools_follow_it(agent):
     result = agent.do("browser_click", {"ref": "@e1"}, effect=lambda: agent.server.open("chat", "https://shop.example/chat"))
@@ -319,6 +346,21 @@ def test_click_returns_its_download_once(agent):
     assert agent.do("browser_get_downloads")["files"] == []
 
 
+class NotMounted(FakePolicy):
+    def cache_path(self, path):
+        raise ValueError("No agent-visible cache path")
+
+
+def test_download_outside_the_sandbox_is_still_returned(tmp_path, monkeypatch):
+    module.browsers._open.clear()
+    agent = Agent(tmp_path, policy=NotMounted())
+    monkeypatch.setattr(requests, "request", lambda *a, **kw: agent.server.request(*a, **kw))
+    with agent.host:
+        agent.browse().server.download("main", "bill", b"%PDF")
+        file = agent.do("browser_get_downloads")["files"][0]
+    assert pathlib.Path(file["path"]).read_bytes() == b"%PDF" and "cannot read" in file["path_note"]
+
+
 def test_same_name_never_overwrites(agent):
     (agent.home / "cache" / "documents" / "bill.pdf").write_bytes(b"old")
     agent.server.download("main", "bill", b"new")
@@ -434,6 +476,41 @@ def test_upload_accepts_the_path_a_sandbox_sees(uploads):
         module.files.stage_upload(services, "/root/.hermes/cache/documents/../../.env")
 
 
+def test_upload_works_when_the_sandbox_has_no_cache_folder(uploads):
+    folder, home, _ = uploads
+    services = FakeServices(settings={"uploads_dir": str(folder)}, profile_home=home, policy=NotMounted()).to_services()
+    (home / "cache" / "documents" / "id.pdf").write_bytes(b"id")
+    assert module.files.stage_upload(services, str(home / "cache" / "documents" / "id.pdf")).startswith(str(folder))
+
+
+def test_upload_fills_the_chosen_field_only(tmp_path, monkeypatch):
+    module.browsers._open.clear()
+    (tmp_path / "up").mkdir()
+    agent, steps, moves = Agent(tmp_path, uploads_dir=str(tmp_path / "up")), [], True
+    monkeypatch.setattr(requests, "request", lambda *a, **kw: agent.server.request(*a, **kw))
+    fields = [{"nth": 1, "field": "Front"}, {"nth": 2, "field": "Back"}]
+
+    def evaluate(sent):
+        step, nth = json.loads("[" + sent["expression"].rsplit("(", 1)[1].rstrip(")") + "]")
+        steps.append((step, nth))
+        return {"result": {"list": {"fields": fields}, "prepare": {}, "move": {"attached": "Back"} if moves else {}}[step]}
+    agent.server.routes.update(evaluate=evaluate, upload={"ok": True, "via": "direct_input"})
+    path = agent.home / "cache" / "documents" / "id.pdf"
+    path.write_bytes(b"id")
+    with agent.host:
+        agent.browse()
+        assert agent.do("browser_upload_file", {"path": str(path), "ref": "e3"})["fields"] == fields
+        assert "without nth" not in agent.do("browser_upload_file", {"path": str(path), "nth": 3})["error"]
+        assert not agent.server.actions("upload")
+        steps.clear()
+        assert agent.do("browser_upload_file", {"path": str(path), "nth": 2})["field"] == "Back"
+        assert steps == [("list", 2), ("prepare", 2), ("move", 2)]
+        moves = False
+        assert "page changed" in agent.do("browser_upload_file", {"path": str(path), "nth": 2})["error"]
+        fields[1:], steps[:] = [], []
+        assert agent.do("browser_upload_file", {"path": str(path)})["success"] and steps == [("list", 0)]
+
+
 def test_upload_is_off_without_a_folder(agent):
     assert not agent.host.is_tool_available("browser_upload_file") and agent.host.is_tool_available("browser_tabs")
 
@@ -454,7 +531,9 @@ def test_actionables_keep_only_useful_keys(agent):
         "url": "u", "actionables": [{"ref": "e1", "role": "button", "label": "Go", "disabled": False, "box": [1]},
                                     {"ref": "e2", "visible": False}],
         "inputs": [{"ref": "e3", "label": "Mail", "inputType": "email", "state": {"visible": True, "readOnly": True}}]}
+    agent.server.open("pop")
     result = agent.do("browser_actionables")
+    assert [route for tab, route, _ in agent.server.calls if tab == "pop"] == ["snapshot", "actionables"]
     assert result["actionables"] == [{"ref": "e1", "role": "button", "label": "Go"}]
     assert result["inputs"] == [{"ref": "e3", "label": "Mail", "type": "email", "read_only": True}]
 
@@ -465,6 +544,8 @@ def test_tables(agent):
     agent.server.routes["tables/t1/rows"] = {"rows": [{"A": 1}, {"A": 2}], "totalRows": 3, "offset": 0, "fields": ["A"]}
     assert agent.do("browser_table_rows")["tables"][0]["first_rows"] == [[1], [2], [3]]
     assert agent.do("browser_table_rows", {"table_id": "t1"})["next_offset"] == 2
+    agent.server.routes["tables/t9/rows"] = Response(404, {"error": "Rendered table not found or unavailable"})
+    assert "without table_id" in agent.do("browser_table_rows", {"table_id": "t9"})["error"]
 
 
 def test_extract(agent):
@@ -492,7 +573,20 @@ def test_click_css_clicks_only_one_uncovered_match(agent):
     assert agent.do("browser_click_css", {"text": "Send"})["clicked"] == "<div>" and agent.server.actions("click")
 
 
+def test_page_text_in_a_refusal_is_redacted(agent):
+    agent.server.routes["evaluate"] = {"result": {"count": 1, "covered_by": "<div>sk-secret</div>"}}
+    error = agent.do("browser_click_css", {"text": "Send"})["error"]
+    assert "[REDACTED]" in error and "sk-secret" not in error
+
+
 # ---- Sites ----
+
+@pytest.mark.parametrize("url", ["http://10.0.0.1/?u=youtu.be/abcdefghijk", "https://notyoutube.com/watch?v=abcdefghijk",
+                                 "https://blocked.youtube.com/watch?v=abcdefghijk"])
+def test_transcript_only_opens_allowed_youtube_urls(agent, url):
+    agent.server.routes["/youtube/transcript"] = lambda sent: pytest.fail("sent to the server")
+    assert agent.do("browser_youtube_transcript", {"url": url})["error"]
+
 
 def test_search_follows_the_user_language(agent):
     agent.do("browser_search", {"site": "wikipedia", "query": "a b&c"})
