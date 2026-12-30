@@ -1,884 +1,514 @@
-"""camofox-files against a stand-in for the camofox plugin. Run from a Hermes checkout's Python:
-``python tests/test_camofox_files.py`` (with hermes-agent on sys.path) or ``pytest tests``."""
+"""The plugin against an in-memory Camofox server, through the SDK's own test host: ``pytest tests`` with a
+hermes-agent checkout (1.1.0 or later) on the Python path."""
 
-import functools
 import hashlib
 import importlib.util
-from unittest.mock import patch
 import json
 import os
 import pathlib
+import re
 import sys
-import tempfile
+import threading
 import time
-from types import SimpleNamespace
+import uuid
+
+import pytest
+import requests
+
+from hermes_sdk import ToolError, middleware
+from hermes_sdk.testing import FakePolicy, FakeServices, TestHost
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("camofox_files", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
+module = importlib.util.module_from_spec(_spec)
+sys.modules["camofox_files"] = module
+_spec.loader.exec_module(module)
 
+TASK = "0a1b2c3d-task-of-the-test"
 
-def _load():
-    spec = importlib.util.spec_from_file_location("camofox_files", ROOT / "__init__.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
+class Response:
+    def __init__(self, status=200, data=None, body=b""):
+        self.status_code, self.data, self.body = status, data, body
 
-class FakeClient:
-    """Records calls and answers the three camofox-browser file routes."""
-
-    def __init__(self, config):
-        self.config, self.calls = config, []
-        self.downloads, self.bodies, self.current_pdf = [], {}, None
-
-    def get_camofox_config(self):
-        return self.config
-
-    def tab_path(self, session, suffix):
-        return f"/tabs/{session['tab_id']}/{suffix}"
-
-    def user_params(self, session):
-        return {"userId": session["user_id"]}
-
-    def post(self, path, body):
-        self.calls.append(("POST", path, body))
-        if path.endswith("/fetch-current-resource"):
-            if self.current_pdf is None:
-                raise RuntimeError("415: Current resource is not a PDF")
-            did = f"pdf-{len(self.downloads)}"
-            self.downloads.append({"id": did, "filename": "document.pdf", "state": "completed"})
-            self.bodies[did] = self.current_pdf
-            return {"download": {"id": did}}
-        return {"ok": True, "via": "direct_input"}
-
-    def get(self, path, params=None):
-        return {"downloads": self.downloads}
-
-    def get_raw(self, path, params=None):
-        return SimpleNamespace(content=self.bodies[path.split("/")[-2]])
-
-
-def _env():
-    home = pathlib.Path(tempfile.mkdtemp(dir=os.environ["CAMOFOX_TEST_ROOT"]))
-    os.environ["HERMES_HOME"] = str(home)
-    os.environ.pop("TERMINAL_ENV", None)
-    uploads = home / "uploads"
-    uploads.mkdir()
-    documents = home / "cache" / "documents"
-    documents.mkdir(parents=True)
-    client = FakeClient({"uploads_dir": str(uploads), "server_uploads_dir": "/data/uploads"})
-    session = {"tab_id": "t1", "user_id": "u1"}
-
-    def with_tab(task_id, body, read_only=False):
-        try:
-            return body(session)
-        except Exception as e:
-            return json.dumps({"success": False, "error": str(e)})
-
-    browser = SimpleNamespace(
-        client=client, policy=SimpleNamespace(redact_output=lambda v: v), check_camofox_configured=lambda: True,
-        _with_tab=with_tab, _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
-    plugin = _load()
-    plugin._camofox = lambda: browser
-    return plugin, client, home, uploads, documents
-
-
-def test_upload_stages_cache_file_and_sends_server_path():
-    plugin, client, _, uploads, documents = _env()
-    (documents / "cv.pdf").write_bytes(b"%PDF")
-    result = json.loads(plugin.handle_upload_file({"path": str(documents / "cv.pdf"), "ref": "@e7"}))
-    assert result == {"success": True, "uploaded": "cv.pdf", "via": "direct_input"}
-    _, path, body = client.calls[0]
-    assert path == "/tabs/t1/upload" and body["ref"] == "e7"
-    assert body["path"].startswith("/data/uploads/hermes-upload-") and body["path"].endswith("/cv.pdf")
-    assert (uploads / body["path"].removeprefix("/data/uploads/")).read_bytes() == b"%PDF"
-
-
-def test_upload_refuses_files_outside_the_cache():
-    plugin, client, home, _, documents = _env()
-    (home / ".env").write_text("KEY=1")
-    (documents / "link.txt").symlink_to(home / ".env")
-    for path in (home / ".env", documents / ".." / ".." / ".env", documents / "link.txt"):
-        result = json.loads(plugin.handle_upload_file({"path": str(path)}))
-        assert result["success"] is False and "Hermes cache" in result["error"]
-    assert not client.calls
-
-
-def test_upload_off_without_uploads_dir():
-    plugin, client, _, _, documents = _env()
-    client.config = {}
-    (documents / "a.txt").write_text("a")
-    assert "uploads_dir" in json.loads(plugin.handle_upload_file({"path": str(documents / "a.txt")}))["error"]
-    assert plugin.check_upload_available() is False
-
-
-def test_old_staging_dirs_are_pruned():
-    plugin, _, _, uploads, documents = _env()
-    old, other = uploads / "hermes-upload-old", uploads / "other"
-    old.mkdir(), other.mkdir()
-    for d in (old, other):
-        os.utime(d, (time.time() - 2 * 86400,) * 2)
-    (documents / "a.txt").write_text("a")
-    plugin.handle_upload_file({"path": str(documents / "a.txt")})
-    assert not old.exists() and other.exists()
-
-
-def test_downloads_saved_once_without_overwrite():
-    plugin, client, _, _, documents = _env()
-    (documents / "facture.pdf").write_bytes(b"old")
-    client.downloads = [{"id": "d1", "filename": "facture.pdf", "state": "completed"},
-                        {"id": "d2", "filename": "../../.env", "state": "completed"},
-                        {"id": "d3", "filename": "big.zip", "state": "in_progress"},
-                        {"id": "d4", "filename": "bad.pdf", "state": "failed", "failure": "canceled"}]
-    client.bodies = {"d1": b"new", "d2": b"x"}
-    result = json.loads(plugin.handle_get_downloads({}))
-    names = [f["filename"] for f in result["files"]]
-    assert names[0].startswith("facture-") and (documents / "facture.pdf").read_bytes() == b"old"
-    assert all(os.path.dirname(f["path"]) == str(documents) for f in result["files"])
-    assert result["in_progress"] == ["big.zip"] and [(f["filename"], f["error"]) for f in result["failed"]] == [("bad.pdf", "canceled")]
-    again = json.loads(plugin.handle_get_downloads({}))
-    assert again["files"] == [] and again["in_progress"] == ["big.zip"]
-
-
-def test_current_pdf_is_captured_first():
-    plugin, client, _, _, documents = _env()
-    assert json.loads(plugin.handle_get_downloads({"current_pdf": True}))["success"] is False
-    client.current_pdf = b"%PDF-inline"
-    result = json.loads(plugin.handle_get_downloads({"current_pdf": "true"}))
-    assert result["files"][0]["filename"] == "document.pdf"
-    assert (documents / "document.pdf").read_bytes() == b"%PDF-inline"
-
-
-def _completed_inline_download(status=404, corrupt=False):
-    import base64
-    import hashlib
-    from requests import HTTPError, Response
-
-    plugin, client, _, _, documents = _env()
-    content = b"original captured bytes"
-    item = {"id": "d1", "filename": "book.epub", "state": "completed",
-            "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
-
-    def get(path, params=None):
-        client.calls.append(("GET", path, params))
-        result = dict(item)
-        if params and params.get("includeData"):
-            result["dataBase64"] = base64.b64encode(b"tampered" if corrupt else content).decode()
-        return {"downloads": [result]}
-
-    def get_raw(path, params=None):
-        response = Response()
-        response.status_code = status
-        raise HTTPError("Download content route failed", response=response)
-
-    client.get, client.get_raw = get, get_raw
-    return plugin, client, documents, content
-
-
-def test_completed_download_uses_same_user_inline_api_after_content_404():
-    plugin, client, documents, content = _completed_inline_download()
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert result["success"] and (documents / "book.epub").read_bytes() == content
-    assert result["files"][0]["transfer_method"] == "inline_compatibility"
-    fallback = [call for call in client.calls if call[2].get("includeData")]
-    assert len(fallback) == 1 and fallback[0][1] == "/tabs/t1/downloads"
-    assert fallback[0][2]["userId"] == "u1" and fallback[0][2]["maxBytes"] == 20971520
-    assert fallback[0][2]["includeData"] == "true"
-
-
-def test_twenty_404s_share_one_inline_response():
-    plugin, client, documents, _ = _completed_inline_download()
-    get = client.get
-    def batch(path, params=None):
-        body = get(path, params)["downloads"][0]
-        return {"downloads": [dict(body, id=str(i), filename=f"{i}.epub") for i in range(20)]}
-    client.get = batch
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert len(result["files"]) == len(list(documents.iterdir())) == 20
-    assert len([c for c in client.calls if c[2].get("includeData")]) == 1
-
-
-def test_partial_download_error_keeps_success_and_allows_retry():
-    plugin, client, _, _, _ = _env()
-    client.downloads = [dict(id=i, filename=i, state="completed") for i in ("a", "b")]
-    client.bodies["a"] = b"first"
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert result["files"][0]["filename"] == "a" and result["failed"][0]["filename"] == "b"
-    client.bodies["b"] = b"second"
-    again = json.loads(plugin.handle_get_downloads({}))
-    assert [f["filename"] for f in again["files"]] == ["b"]
-
-
-def test_inline_compatibility_rejects_bytes_that_differ_from_capture():
-    plugin, _, documents, _ = _completed_inline_download(corrupt=True)
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert not result["success"] and not list(documents.iterdir())
-    assert "capture metadata" in result["error"]
-
-
-def test_inline_compatibility_does_not_retry_an_authorization_denial():
-    plugin, client, documents, _ = _completed_inline_download(status=403)
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert not result["success"] and not list(documents.iterdir())
-    assert not any(call[2].get("includeData") for call in client.calls)
-
-
-class FakeTabsClient:
-    """GET /tabs, POST /tabs, activate and DELETE /tabs/<id>, for one session."""
-
-    def __init__(self):
-        self.session = {"tab_id": "opener", "user_id": "u1", "session_key": "task_a"}
-        self.tabs = [{"tabId": "opener", "listItemId": "task_a", "url": "https://shop/contact", "title": "Contact"},
-                     {"tabId": "other", "listItemId": "task_b", "url": "https://x", "title": "Other session"}]
-        self.calls, self.downloads, self.bodies = [], [], {}
-
-    def get_session(self, task_id):
-        return self.session
-
-    def user_params(self, session):
-        return {"userId": session["user_id"]}
-
-    def tab_path(self, session, suffix):
-        return f"/tabs/{session['tab_id']}/{suffix}"
-
-    def get(self, path, params=None):
-        if path.endswith("/downloads"):
-            return {"downloads": list(self.downloads)}
-        return {"tabs": list(self.tabs)}
-
-    def get_raw(self, path, params=None):
-        return SimpleNamespace(content=self.bodies[path.split("/")[-2]])
-
-    def post(self, path, body):
-        self.calls.append(("POST", path))
-        return {"ok": True}
-
-    def create_tab(self, body):
-        self.tabs.append({"tabId": "second", "listItemId": body["listItemId"], "url": body["url"], "title": ""})
-        return {"tabId": "second", "url": body["url"]}
-
-    def delete(self, path, body=None):
-        self.calls.append(("DELETE", path))
-        self.tabs = [t for t in self.tabs if t["tabId"] != path.rsplit("/", 1)[-1]]
-        return {"ok": True}
-
-    def resync_tab(self, session):
-        mine = [t for t in self.tabs if t["listItemId"] == session["session_key"]]
-        session["tab_id"] = mine[-1]["tabId"] if mine else None
-
-
-def _windows(snapshot=None):
-    client, seen = FakeTabsClient(), []
-
-    def run_on_tab(session, body, read_only=False):
-        return body(session)
-
-    browser = SimpleNamespace(
-        client=client, _run_on_tab=run_on_tab, check_camofox_configured=lambda: True,
-        _fetch_snapshot=lambda session, offset=0: {
-            "snapshot": f"Current window from {offset}" if snapshot is None else snapshot, "element_count": 0},
-        browser_scroll=lambda direction, task_id=None: f"official {direction}", _SCROLL_REPEAT=5,
-        policy=SimpleNamespace(navigation_policy_error=lambda url: (url, None), redact_output=lambda v: v),
-        _dumps=json.dumps, _fail=lambda m: json.dumps({"success": False, "error": m}))
-    plugin = _load()
-    plugin._camofox = lambda: browser
-    assert plugin.check_tabs_available() and plugin.check_tabs_available()  # wraps only once
-    browser._with_tab = lambda task, body, read_only=False: browser._run_on_tab(
-        client.session, body, read_only=read_only)
-
-    def action(side_effect=lambda: None, read_only=False):
-        def body(session):
-            side_effect()
-            seen.append(session["tab_id"])
-            return json.dumps({"success": True})
-        return json.loads(browser._run_on_tab(client.session, body, read_only=read_only))
-    return plugin, client, action, seen
-
-
-def test_popup_opened_by_hand_is_followed_and_reported():
-    plugin, client, action, seen = _windows()
-    assert "new_window" not in action()  # first look only records the known windows
-    client.tabs.append({"tabId": "chat", "listItemId": "task_a", "url": "https://shop/message-us", "title": "Chat"})
-    result = action(read_only=True)  # e.g. inspecting the chat opened by hand
-    assert result["new_window"]["url"] == "https://shop/message-us"
-    assert result["new_window"]["previous_tab_id"] == "opener"
-    assert seen[-1] == "chat" and client.session["tab_id"] == "chat"
-    assert "new_window" not in action()
-
-
-def test_late_popup_never_receives_an_opener_action():
-    plugin, client, action, seen = _windows()
-    action(read_only=True)
-    client.tabs.append({"tabId": "late", "listItemId": "task_a", "url": "https://ads.example/"})
-    result = action()
-    assert not result["success"] and result["new_window"]["previous_tab_id"] == "opener"
-    assert seen == ["opener"]
-    assert not action()["success"] and seen == ["opener"]
-    assert action(read_only=True)["success"] and seen[-1] == "late"
-    assert not action()["success"]  # unrelated read, still no snapshot
-    assert plugin._camofox()._fetch_snapshot(client.session, 7)["snapshot"] == "Current window from 7"
-    assert action()["success"]
-
-
-def test_two_window_downloads_are_merged_even_after_failure():
-    _env()
-    for state in ("completed", "failed", "in_progress"):
-        plugin, client, action, _ = _windows()
-        action(read_only=True)
-        get = client.get
-        def files(path, params=None):
-            if path.endswith("/downloads"):
-                tab = path.split("/")[2]
-                return {"downloads": [dict(id=tab, filename=tab+".pdf",
-                                           state=state if tab=="opener" else "completed")]}
-            return get(path, params)
-        client.bodies = {"opener": b"first", "pop": b"second"}
-        client.get = files
-        result = action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))
-        assert [f["tab_id"] for f in result["downloads"]["files"]] == (
-            ["opener", "pop"] if state=="completed" else ["pop"])
-        if state == "failed":
-            assert result["downloads"]["failed"][0]["filename"] == "opener.pdf"
-
-
-def test_late_opener_capture_can_be_polled_from_popup():
-    _env()
-    plugin, client, action, _ = _windows()
-    action(read_only=True)
-    result = action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))
-    assert "downloads" not in result
-    get = client.get
-    client.get = lambda path, params=None: (
-        {"downloads": [dict(id="late", filename="late.pdf", state="completed")]}
-        if path == "/tabs/opener/downloads" else get(path, params))
-    client.bodies["late"] = b"late"
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert result["files"][0]["tab_id"] == "opener"
-    assert client.session["tab_id"] == "pop"
-    assert not json.loads(plugin.handle_get_downloads({}))["files"]
-
-
-def test_popup_found_by_a_read_keeps_the_opener_polled():
-    _env()
-    plugin, client, action, _ = _windows()
-    action(read_only=True)
-    client.tabs.append({"tabId": "pop", "listItemId": "task_a"})
-    assert action(read_only=True)["new_window"]["tab_id"] == "pop"
-    get = client.get
-    client.get = lambda path, params=None: (
-        {"downloads": [dict(id="late", filename="late.pdf", state="completed")]}
-        if path == "/tabs/opener/downloads" else get(path, params))
-    client.bodies["late"] = b"late"
-    assert json.loads(plugin.handle_get_downloads({}))["files"][0]["tab_id"] == "opener"
-
-
-def test_blank_window_is_released_by_an_empty_snapshot():
-    plugin, client, action, _ = _windows(snapshot="")
-    action()
-    action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a", "url": "about:blank"}))
-    assert not action()["success"]
-    plugin._camofox()._fetch_snapshot(client.session)
-    assert action()["success"]
-
-
-def test_current_pdf_of_a_new_window_needs_no_snapshot():
-    _env()
-    plugin, client, action, _ = _windows()
-    action()
-    action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))
-    assert json.loads(plugin.handle_get_downloads({"current_pdf": True}))["success"]
-    assert client.calls == [("POST", "/tabs/pop/fetch-current-resource")]
-    assert not action()["success"]  # acting on the page still does
-
-
-def test_scroll_reports_the_download_and_window_of_any_step():
-    _env()
-    plugin, client, action, _ = _windows()
-    action()
-    post, client.bodies["d"] = client.post, b"x"
-
-    def first_step(path, body):
-        if not client.calls:
-            client.downloads.append(dict(id="d", filename="late.pdf", state="completed"))
-            client.tabs.append({"tabId": "pop", "listItemId": "task_a"})
-        return post(path, body)
-    client.post = first_step
-    result = json.loads(plugin._camofox().browser_scroll("down"))
-    assert result["scrolled"] == "down" and result["new_window"]["tab_id"] == "pop"
-    assert result["downloads"]["files"][0]["filename"] == "late.pdf"
-    assert client.calls == [("POST", "/tabs/opener/scroll")] * 5
-    assert plugin._camofox().browser_scroll("left") == "official left"
-
-
-def test_failed_transfer_is_replayed_only_on_request():
-    _env()
-    plugin, client, action, _ = _windows()
-    client.downloads = [dict(id="d", filename="big.zip", state="completed")]
-    requested = []
-
-    def request(method, path, **kwargs):
-        requested.append(path)
-        raise ConnectionError("cut")
-    client.request = request
-    assert action()["downloads"]["failed"][0]["retryable"]
-    assert "downloads" not in action() and len(requested) == 1
-    assert json.loads(plugin.handle_get_downloads({}))["failed"] and len(requested) == 2
-
-
-def test_opener_download_survives_popup():
-    plugin, client, action, seen = _windows()
-    action(read_only=True)
-    get = client.get
-
-    def files(path, params=None):
-        if path == "/tabs/opener/downloads":
-            return {"downloads": [{"id": "d", "filename": "file.pdf", "state": "in_progress"}]}
-        return get(path, params)
-
-    client.get = files
-    result = action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))
-    assert result["downloads"]["in_progress"] == ["file.pdf"]
-    assert result["new_window"]["tab_id"] == "pop" and seen[-1] == "opener"
-
-
-def test_popup_opened_by_the_action_itself():
-    plugin, client, action, seen = _windows()
-    action()
-    pop = {"tabId": "pop", "listItemId": "task_a", "url": "about:blank", "title": ""}
-    result = action(lambda: client.tabs.append(pop))
-    assert result["new_window"]["tab_id"] == "pop" and client.session["tab_id"] == "pop"
-    assert seen[-1] == "opener"  # the click itself ran on the opener
-
-
-def test_click_saves_its_download():
-    plugin, client, action, _ = _windows()
-    home = pathlib.Path(tempfile.mkdtemp(dir=os.environ["CAMOFOX_TEST_ROOT"]))
-    os.environ["HERMES_HOME"] = str(home)
-    os.environ.pop("TERMINAL_ENV", None)
-    assert "downloads" not in action()
-    client.bodies["d1"] = b"%PDF"
-
-    def click():
-        client.downloads.append({"id": "d1", "filename": "facture.pdf", "state": "completed"})
-        client.downloads.append({"id": "d2", "filename": "carte.pdf", "state": "failed",
-                                 "failure": "Permission denied", "url": "blob:https://af/x"})
-    result = action(click)
-    assert result["downloads"]["files"][0]["filename"] == "facture.pdf"
-    assert (home / "cache" / "documents" / "facture.pdf").read_bytes() == b"%PDF"
-    assert "JavaScript" in result["downloads"]["failed"][0]["hint"]
-    assert "downloads" not in action()  # each download reported once
-    client.downloads.append({"id": "d3", "filename": "x.pdf", "state": "completed"})
-    assert "downloads" not in action(read_only=True)  # a snapshot does not collect
-
-
-def test_tabs_list_switch_open_close():
-    plugin, client, action, _ = _windows()
-    listing = json.loads(plugin.handle_tabs({}))["tabs"]
-    assert [t["tab_id"] for t in listing] == ["opener"]  # other sessions' tabs are not shown
-    opened = json.loads(plugin.handle_tabs({"action": "open", "url": "https://shop/orders"}))
-    assert opened["tab_id"] == "second" and client.session["tab_id"] == "second"
-    snapshot = lambda: plugin._camofox()._fetch_snapshot(client.session)
-    assert not action()["success"]  # refs of the previous tab must not act here
-    snapshot()
-    assert "new_window" not in action()  # its own new tab is not reported as a new window
-    assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "opener"}))["success"] is True
-    assert client.session["tab_id"] == "opener" and ("POST", "/tabs/opener/activate") in client.calls
-    assert not action()["success"]
-    snapshot()
-    json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "opener"}))
-    assert action()["success"]  # already there: nothing changed
-    assert json.loads(plugin.handle_tabs({"action": "switch", "tab_id": "other"}))["success"] is False
-    closed = json.loads(plugin.handle_tabs({"action": "close", "tab_id": "opener"}))
-    assert closed["current_tab_id"] == "second" and not action()["success"]
-
-
-def _reads(answers):
-    """The plugin over a client that answers GET/POST by path suffix from ``answers``."""
-    calls = []
-
-    def answer(method, path, payload):
-        calls.append((method, path, payload))
-        value = next(v for k, v in answers.items() if path.endswith(k))
-        return value(payload) if callable(value) else value
-
-    session = {"tab_id": "t1", "user_id": "u1"}
-    client = SimpleNamespace(
-        tab_path=lambda s, suffix: f"/tabs/{s['tab_id']}/{suffix}", user_params=lambda s: {"userId": s["user_id"]},
-        get=lambda path, params=None: answer("GET", path, params),
-        post=lambda path, body, timeout=None: answer("POST", path, body))
-    browser = SimpleNamespace(
-        client=client, policy=SimpleNamespace(redact_output=lambda v: v, redact_text=lambda v: v,
-                                              truncate_snapshot=lambda v, max_chars=None: v[:max_chars]),
-        _with_tab=lambda task_id, body, read_only=False: body(session), _dumps=json.dumps,
-        _fail=lambda m: json.dumps({"success": False, "error": m}),
-        _snapshot_data=lambda s, offset=0: answer("GET", "/snapshot", None),
-        _fetch_snapshot=lambda s, offset=0: {"snapshot": "- page", "element_count": 1, "next_offset": 9},
-        browser_navigate=lambda url, task_id=None: json.dumps({"success": True, "url": url}))
-    plugin = _load()
-    plugin._camofox = lambda: browser
-    return plugin, calls
-
-
-def test_links_filter_and_paging():
-    links = [{"text": f"Lien {i}", "url": f"https://x/{'facture' if i % 2 else 'page'}/{i}"} for i in range(10)]
-    plugin, calls = _reads({"/links": lambda p: {"links": links[p["offset"]:p["offset"] + p["limit"]],
-                                                 "pagination": {"total": len(links)}}})
-    page = json.loads(plugin.handle_links({"limit": 4, "offset": 2}))
-    assert [l["text"] for l in page["links"]] == ["Lien 2", "Lien 3", "Lien 4", "Lien 5"] and page["next_offset"] == 6
-    found = json.loads(plugin.handle_links({"contains": "FACTURE", "limit": 2}))
-    assert found["total"] == 5 and [l["text"] for l in found["links"]] == ["Lien 1", "Lien 3"]
-    assert found["next_offset"] == 2
-    assert "next_offset" not in json.loads(plugin.handle_links({"contains": "facture", "offset": 4}))
-
-
-def test_tables_listing_then_rows():
-    snapshot = {"structure": {"tables": [{"tableId": "pop", "headers": ["Pays", "Habitants"], "rowCount": 120,
-                                          "rows": [["Inde", "1"], ["Chine", "2"], ["USA", "3"], ["X", "4"]]}]}}
-    plugin, calls = _reads({"/snapshot": snapshot, "/rows": lambda p: {
-        "fields": ["Pays", "Habitants"], "totalRows": 120, "offset": p["offset"], "rows": [["a", "b"]] * 50}})
-    listing = json.loads(plugin.handle_table_rows({}))["tables"][0]
-    assert listing["table_id"] == "pop" and listing["rows"] == 120 and len(listing["first_rows"]) == 3
-    rows = json.loads(plugin.handle_table_rows({"table_id": "pop", "offset": 50}))
-    assert rows["next_offset"] == 100 and calls[-1][1] == "/tabs/t1/tables/pop/rows"
-    assert "next_offset" not in json.loads(plugin.handle_table_rows({"table_id": "pop", "offset": 100}))
-
-
-def test_extract_builds_schema_from_refs():
-    plugin, calls = _reads({"/snapshot": {}, "/extract": {"ok": True, "data": {"prix": "12 €"}}})
-    assert json.loads(plugin.handle_extract({"fields": {"prix": "@e12"}}))["data"] == {"prix": "12 €"}
-    schema = calls[-1][2]["schema"]
-    assert schema["properties"]["prix"]["x-ref"] == "e12" and calls[0][1] == "/snapshot"  # refs refreshed first
-    assert json.loads(plugin.handle_extract({"fields": {}}))["success"] is False
-
-
-def test_actionables_keep_only_useful_keys():
-    plugin, _ = _reads({"/actionables": {"url": "u", "actionables": [
-        {"ref": "e1", "label": "OK", "role": "button", "href": "", "disabled": False, "visible": True},
-        {"ref": "e2", "label": "caché", "role": "link", "visible": False}],
-        "inputs": [{"ref": "e3", "label": "Nom", "inputType": "text", "state": {"visible": True, "readOnly": False}}]}})
-    out = json.loads(plugin.handle_actionables({}))
-    assert out["actionables"] == [{"ref": "e1", "role": "button", "label": "OK"}]
-    assert out["inputs"] == [{"ref": "e3", "label": "Nom", "type": "text"}]
-
-
-def test_click_css_clicks_only_a_single_uncovered_match():
-    plugin, client, *_ = _env()
-    plugin._camofox()._tab_gone = lambda e: False
-    posted, found = [], {}
-
-    def post(path, body):
-        posted.append((path.rsplit("/", 1)[1], body))
-        return {"result": found} if path.endswith("/evaluate") else {"ok": True, "url": "u"}
-    client.post = post
-
-    def click(result, **args):
-        posted.clear(), found.clear(), found.update(result)
-        return json.loads(plugin.handle_click_css(args)), [p[0] for p in posted]
-    out, calls = click({"count": 1, "element": "<div id=send>"}, selector="#send")
-    assert out["success"] and out["clicked"] == "<div id=send>" and calls == ["evaluate", "click"]
-    assert '("#send", "", 0, ' in posted[0][1]["expression"]
-    out, calls = click({"count": 2, "candidates": ["<a>", "<b>"]}, text="Suivant")
-    assert not out["success"] and out["candidates"] == ["<a>", "<b>"] and calls == ["evaluate"]
-    out, calls = click({"count": 0, "candidates": []}, selector="#nope")
-    assert not out["success"] and calls == ["evaluate"], "no click: the server would destroy the tab after 30 s"
-    out, calls = click({"count": 1, "covered_by": "<div id=banner>"}, selector="#send")
-    assert not out["success"] and "banner" in out["error"] and calls == ["evaluate"]
-    assert not click({}, selector=" ")[0]["success"]
-
-
-def test_wait_then_snapshot():
-    plugin, calls = _reads({"/wait": {"ok": True, "ready": True}})
-    out = json.loads(plugin.handle_wait({"timeout_s": 500, "dismiss_consent": True}))
-    assert out["ready"] and out["snapshot"] == "- page" and out["element_count"] == 1 and out["next_offset"] == 9
-    assert calls[0][2] == {"userId": "u1", "timeout": 60000, "dismissConsent": True}
-
-
-def test_wait_selectors_and_legacy_server():
-    plugin, calls = _reads({"/wait": lambda body: {**body, "ready": True}})
-    for state in ("visible", "hidden", "attached", "detached"):
-        out = json.loads(plugin.handle_wait({"selector": "#order", "state": state}))
-        assert out["ready"] and out["snapshot"] == "- page"
-        assert calls[-1][2]["selector"] == "#order" and calls[-1][2]["state"] == state
-    for invalid in [{"selector": "  "}, {"state": "hidden"}, {"selector": "#a", "state": "invalid"}]:
-        assert not json.loads(plugin.handle_wait(invalid))["success"]
-    assert len(calls) == 4
-    old, _ = _reads({"/wait": {"ready": True}})
-    assert not json.loads(old.handle_wait({"selector": "#order"}))["success"]
-
-
-def test_wait_selector_timeout_does_not_retry():
-    import requests
-    def timeout(body):
-        response = requests.Response()
-        response.status_code = 408
-        response._content = b'{"code":"selector_timeout","tabKept":true}'
-        raise requests.HTTPError(response=response)
-    plugin, calls = _reads({"/wait": timeout})
-    out = json.loads(plugin.handle_wait({"selector": "#order"}))
-    assert not out["ready"] and not out["success"] and out["tab_kept"] and len(calls) == 1
-
-
-class StreamResponse:
-    def __init__(self, chunks):
-        self.chunks, self.closed = chunks, False
-
-    @property
-    def content(self):
-        raise AssertionError("Streaming transfer must not materialize response.content")
+    def json(self):
+        if self.data is None:
+            raise ValueError("no JSON")
+        return self.data
 
     def iter_content(self, chunk_size):
-        yield from self.chunks
+        yield from (self.body[i:i + chunk_size] for i in range(0, len(self.body), chunk_size)) if isinstance(
+            self.body, bytes) else self.body
 
     def close(self):
-        self.closed = True
+        pass
+
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *exc: None
 
 
-def _request_stream(self, method, path, *, params, stream, timeout):
-    assert method == "get" and stream is True and timeout == (15, 120)
-    return StreamResponse([self.get_raw(path, params).content])
+class Camofox:
+    """GET /tabs, the tab routes and the downloads of one browser user."""
+
+    def __init__(self, user, key):
+        self.user, self.key = user, key
+        self.tabs, self.calls, self.files, self.routes, self.bodies = [], [], {}, {}, {}
+        self.down = False
+
+    def open(self, tab, url="https://shop.example/", key=None):
+        self.tabs.append({"tabId": tab, "listItemId": key or self.key, "url": url, "title": tab})
+
+    def download(self, tab, ident, body=b"", state="completed", **extra):
+        self.files.setdefault(tab, []).append({"id": ident, "filename": f"{ident}.pdf", "state": state, **extra})
+        self.bodies[ident] = body
+
+    def actions(self, suffix):
+        return [(tab, body) for tab, route, body in self.calls if route == suffix]
+
+    def request(self, method, url, headers=None, timeout=None, params=None, json=None, stream=False):
+        if self.down:
+            raise requests.ConnectionError("refused")
+        path, sent = url.removeprefix("http://camofox"), {**(params or {}), **(json or {})}
+        if path == "/youtube/transcript":
+            return Response(data=self.routes[path](sent))
+        if path == "/tabs" and method == "GET":
+            return Response(data={"tabs": list(self.tabs) if sent["userId"] == self.user else []})
+        assert sent["userId"] == self.user
+        if path == "/tabs":
+            self.open("opened", sent["url"], sent["listItemId"])
+            return Response(data={"tabId": "opened", "url": sent["url"]})
+        _, _, tab, *rest = path.split("/")
+        if not any(item["tabId"] == tab for item in self.tabs):
+            return Response(404, {"error": "Tab not found"})
+        if method == "DELETE":
+            self.tabs = [item for item in self.tabs if item["tabId"] != tab]
+            return Response(data={"ok": True})
+        suffix = "/".join(rest)
+        self.calls.append((tab, suffix, sent))
+        if suffix == "downloads" and suffix not in self.routes:
+            return Response(data={"downloads": self.files.get(tab, [])})
+        if rest[0] == "downloads" and len(rest) == 3:
+            body = self.bodies[rest[1]]
+            return body if isinstance(body, Response) else Response(body=body)
+        answer = self.routes.get(suffix, {"snapshot": f"page {tab}", "refsCount": 1} if suffix == "snapshot" else {"ok": True})
+        answer = answer(sent) if callable(answer) else answer
+        return answer if isinstance(answer, Response) else Response(data=answer)
 
 
-FakeClient.request = _request_stream
-FakeTabsClient.request = _request_stream
+class HostSettings(dict):
+    def get(self, key):
+        return super().get(key)
 
 
-def test_streamed_200_mib_capture_never_materializes_response_content():
-    plugin, client, _, _, documents = _env()
-    chunk = b"x" * (1024 * 1024)
-    digest = hashlib.sha256()
-    for _ in range(200):
-        digest.update(chunk)
-    expected = digest.hexdigest()
-    client.downloads = [{"id": "large", "filename": "large.bin", "state": "completed",
-                         "bytes": 200 * len(chunk), "sha256": expected}]
-    response = StreamResponse(chunk for _ in range(200))
-    client.request = lambda *args, **kwargs: response
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert result["success"] and response.closed
-    actual = result["files"][0]
-    assert actual["bytes"] == 200 * len(chunk) and actual["sha256"] == expected
-    assert actual["delivery_state"] == "not_attempted"
-    target = documents / "large.bin"
-    assert target.stat().st_size == 200 * len(chunk)
-    assert target.stat().st_mode & 0o777 == 0o600
+class Agent:
+    """One task: ``do`` runs a tool the way Hermes does, middleware included. The official tools are played by
+    ``official``, on the tab the camofox plugin opened."""
+
+    def __init__(self, tmp_path, **settings):
+        self.home = tmp_path / "home"
+        (self.home / "cache" / "documents").mkdir(parents=True)
+        root = self.home / "browser_auth" / "camofox"
+        user = "hermes_" + uuid.uuid5(uuid.NAMESPACE_URL, f"camofox-task:{root}:{TASK}").hex[:10]
+        self.server, self.main, self.reached = Camofox(user, f"task_{TASK[:16]}"), "main", []
+        self.host_settings = HostSettings({"display.language": "de"})
+        self.services = FakeServices(settings=settings, secrets={"CAMOFOX_URL": "http://camofox/"},
+                                     profile_home=self.home, host_settings=self.host_settings, tools=self)
+        self.host = TestHost(module.plugin, services=self.services)
+
+    def call(self, name, args):  # services.tools
+        return self.do(name, args)
+
+    def official(self, name, args):
+        self.reached.append((name, dict(args)))
+        if name == "browser_navigate":
+            if not self.server.tabs:
+                self.server.open(self.main, args["url"])
+            self.server.tabs[0]["url"] = args["url"]
+            return {"success": True, "url": args["url"]}
+        return {"success": True}
+
+    def do(self, name, args=None, effect=lambda: None, task=TASK):
+        args = args or {}
+
+        def next_call(replacement=None):
+            effect()
+            if name in module.plugin._tools:
+                result = self.host.call_tool(name, args, task_id=task)
+                if isinstance(result, ToolError):
+                    result = {"error": result.message, **result.details}
+            else:
+                result = self.official(name, args)
+            return middleware.Forward(json.dumps(result))
+
+        ctx = middleware.MiddlewareContext("camofox-files", None, self.services.to_services())
+        event = middleware.ToolExecution(tool_name=name, args=args, original_args=args, task_id=task)
+        return json.loads(module.follow_windows(ctx, event, next_call).value)
+
+    def browse(self):
+        self.do("browser_navigate", {"url": "https://shop.example/"})
+        return self
 
 
-def test_streamed_corruption_is_rejected_and_partial_file_removed():
-    plugin, client, _, _, documents = _env()
-    client.downloads = [{"id": "bad", "filename": "bad.bin", "state": "completed", "bytes": 6,
-                         "sha256": hashlib.sha256(b"correct").hexdigest()}]
-    response = StreamResponse([b"wrong!"])
-    client.request = lambda *args, **kwargs: response
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert not result["success"] and response.closed and not list(documents.iterdir())
-    assert "capture metadata" in result["error"]
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    module.browsers._open.clear()
+    agent = Agent(tmp_path)
+    monkeypatch.setattr(requests, "request", lambda *a, **kw: agent.server.request(*a, **kw))
+    with agent.host:
+        yield agent.browse()
 
 
-def test_streamed_limit_and_network_failure_remove_partial_files():
-    for failure in [False, True]:
-        plugin, client, _, _, documents = _env()
-        client.downloads = [{"id": "limited", "filename": "limited.bin", "state": "completed"}]
-        def chunks():
-            yield b"abcd"
-            if failure:
-                raise ConnectionError("Synthetic interrupted stream")
-            yield b"efgh"
-        response = StreamResponse(chunks())
-        client.request = lambda *args, **kwargs: response
-        with patch.dict(os.environ, {"CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES": "6"}):
-            result = json.loads(plugin.handle_get_downloads({}))
-        assert not result["success"] and response.closed and not list(documents.iterdir())
+def documents(agent):
+    return sorted(path.name for path in (agent.home / "cache" / "documents").iterdir())
 
 
-def test_inline_aggregate_budget_skip_is_retried_for_only_the_omitted_capture():
-    import base64
-    import requests
-    plugin, client, _, _, documents = _env()
-    payloads={"one":b"first", "two":b"second"}
-    items=[{"id":key,"filename":key+".bin","state":"completed","bytes":len(value),
-            "sha256":hashlib.sha256(value).hexdigest()} for key,value in payloads.items()]
-    calls=[]
-    def get(path,params=None):
-        params=params or {}
-        calls.append(params)
-        if not params.get("includeData"):
-            return {"downloads":items}
-        if params.get("downloadId"):
-            assert params["downloadId"]=="two"
-            return {"downloads":[{**items[1],"dataBase64":base64.b64encode(payloads["two"]).decode()}]}
-        return {"downloads":[{**items[0],"dataBase64":base64.b64encode(payloads["one"]).decode()},
-                             {**items[1],"dataSkipped":"max_bytes_exceeded"}]}
-    def missing(*args,**kwargs):
-        response=requests.Response()
-        response.status_code=404
-        raise requests.HTTPError("Synthetic unavailable binary route",response=response)
-    client.get=get
-    client.get_raw=missing
-    result=json.loads(plugin.handle_get_downloads({}))
-    assert result["success"] and len(result["files"])==2
-    assert (documents/"one.bin").read_bytes()==payloads["one"]
-    assert (documents/"two.bin").read_bytes()==payloads["two"]
-    assert len([call for call in calls if call.get("includeData")])==2
+# ---- Finding the task's tab ----
+
+def test_no_tab_means_navigate_first(agent):
+    assert "browser_navigate first" in agent.do("browser_links", task="another task")["error"]
 
 
-def test_popup_transfer_failure_is_reported_then_retried_without_replaying_successes():
-    _, _, _, _, documents = _env()
-    plugin, client, action, _ = _windows()
-    action(read_only=True)
-    original_get = client.get
-    requested = []
-    def get(path, params=None):
-        if not path.endswith("/downloads"):
-            return original_get(path, params)
-        tab = path.split("/")[2]
-        return {"downloads": [dict(id=tab, filename=tab+".epub", state="completed")]}
-    def request(method, path, **kwargs):
-        tab = path.split("/")[2]
-        requested.append(tab)
-        if tab == "opener" and requested.count(tab) == 1:
-            raise ConnectionError("broken https://example.test/secret?signature=hidden")
-        return StreamResponse([tab.encode()])
-    client.get, client.request = get, request
-    result = action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))["downloads"]
-    assert [f["filename"] for f in result["files"]] == ["pop.epub"]
-    assert result["failed"][0]["tab_id"] == "opener"
-    assert result["failed"][0]["stage"] == "transfer" and "secret" not in json.dumps(result)
-    assert result["failed"][0]["capture_state"] == "completed"
-    assert result["failed"][0]["retryable"]
-    assert client.session["tab_id"] == "pop"
-    retry = json.loads(plugin.handle_get_downloads({}))
-    assert [f["filename"] for f in retry["files"]] == ["opener.epub"]
-    assert json.loads(plugin.handle_get_downloads({}))["files"] == []
-    assert requested == ["opener", "pop", "opener"]
-    assert sorted(p.name for p in documents.iterdir()) == ["opener.epub", "pop.epub"]
+@pytest.mark.parametrize("kind", ["managed", "cron", "fixed"])
+def test_every_identity_of_the_camofox_plugin_is_found(agent, kind):
+    root, task = agent.home / "browser_auth" / "camofox", "cron:job42:run1" if kind == "cron" else TASK
+    digest = lambda *parts: uuid.uuid5(uuid.NAMESPACE_URL, ":".join(map(str, parts))).hex
+    user, key = {
+        "managed": ("hermes_" + digest("camofox-user", root)[:10], "task_" + digest("camofox-session", root, task)[:16]),
+        "cron": ("hermes_ag_" + digest("camofox-agent", root, "cron:job42")[:12],
+                 "agent_" + digest("camofox-agent", root, "cron:job42")[:16]),
+        "fixed": ("me", f"task_{task[:16]}")}[kind]
+    module.browsers._open.clear()
+    services = FakeServices(settings={"user_id": "me"} if kind == "fixed" else {}, profile_home=agent.home,
+                            secrets={"CAMOFOX_URL": "http://camofox"}, host_settings=agent.host_settings).to_services()
+    agent.server.user, agent.server.key = user, key
+    agent.server.tabs = []
+    agent.server.open("theirs")
+    assert module.browsers.need(services, task).current == "theirs"
 
 
-def test_opener_binary_404_over_inline_limit_is_visible_from_popup():
-    from requests import HTTPError, Response
-    _env()
-    plugin, client, action, _ = _windows()
-    action(read_only=True)
-    original_get = client.get
-    def get(path, params=None):
-        assert not (params or {}).get("includeData")
-        if path == "/tabs/opener/downloads":
-            return {"downloads": [dict(id="book", filename="book.epub", state="completed", bytes=21 * 1024**2)]}
-        return original_get(path, params)
-    def request(*args, **kwargs):
-        response = Response()
-        response.status_code = 404
-        raise HTTPError("https://example.test/secret", response=response)
-    client.get, client.request = get, request
-    automatic = action(lambda: client.tabs.append({"tabId": "pop", "listItemId": "task_a"}))["downloads"]
-    explicit = json.loads(plugin.handle_get_downloads({}))
-    for result in (automatic, explicit):
-        assert result["success"] is False and "inline limit" in result["error"]
-        assert result["failed"][0]["tab_id"] == "opener" and "secret" not in json.dumps(result)
-        assert "No new download" not in json.dumps(result)
+def test_tabs_of_other_sessions_are_never_touched(agent):
+    agent.server.open("foreign", key="task_other")
+    assert [tab["tab_id"] for tab in agent.do("browser_tabs")["tabs"]] == ["main"]
+    assert "Unknown tab_id" in agent.do("browser_tabs", {"action": "close", "tab_id": "foreign"})["error"]
 
 
-def test_failed_listing_on_automatic_click_preserves_stage_and_tab():
-    _env()
-    plugin, client, action, _ = _windows()
-    get = client.get
-    def fail_listing(path, params=None):
-        if path.endswith("/downloads"):
-            raise TimeoutError("private URL")
-        return get(path, params)
-    client.get = fail_listing
-    result = action()["downloads"]
-    assert not result["success"] and result["failed"][0]["stage"] == "listing"
-    assert result["failed"][0]["tab_id"] == "opener" and "private URL" not in json.dumps(result)
+# ---- Windows ----
+
+def test_popup_becomes_current_and_official_tools_follow_it(agent):
+    result = agent.do("browser_click", {"ref": "@e1"}, effect=lambda: agent.server.open("chat", "https://shop.example/chat"))
+    assert result["success"] and result["new_window"]["previous_tab_id"] == "main"
+    agent.reached.clear()
+    assert "Nothing was sent" in agent.do("browser_click", {"ref": "@e1"})["error"]
+    assert agent.do("browser_snapshot")["snapshot"] == "page chat"
+    assert agent.do("browser_click", {"ref": "@e2"})["clicked"] == "e2"
+    assert agent.do("browser_type", {"ref": "e3", "text": "hello"})["success"]
+    assert agent.do("browser_press", {"key": "Enter"})["pressed"] == "Enter"
+    assert agent.do("browser_scroll", {"direction": "down"})["success"]
+    assert not agent.reached
+    assert agent.server.actions("click") == [("chat", {"userId": agent.server.user, "ref": "e2"})]
+    assert len(agent.server.actions("scroll")) == 5
 
 
-def test_403_remains_visible_without_retry_or_inline_fallback():
-    plugin, client, _, _ = _completed_inline_download(status=403)
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert not result["success"] and "HTTP 403" in result["error"]
-    assert not result["failed"][0]["retryable"]
-    assert not json.loads(plugin.handle_get_downloads({})).get("failed")
-    assert not any(params.get("includeData") for _, _, params in client.calls)
+def test_late_popup_never_receives_an_opener_action(agent):
+    agent.server.open("late")
+    refused = agent.do("browser_click", {"ref": "e1"})
+    assert "Nothing was sent" in refused["error"] and refused["new_window"]["tab_id"] == "late"
+    assert [name for name, _ in agent.reached] == ["browser_navigate"]
 
 
-def test_server_limits_are_reported_and_smaller_collector_limit_prevents_transfer():
-    plugin, client, _, _, documents = _env()
-    advertised = {"artifactBytes": 1000, "cacheBytes": 4000, "inlineBytes": 12}
-    client.get = lambda *a, **k: {"limits": {**advertised, "other": "private"},
-                                 "downloads": [dict(id="large", filename="book", state="completed", bytes=201)]}
-    with patch.dict(os.environ, {"CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES": "200"}), patch.object(client, "request") as fetch:
-        result = json.loads(plugin.handle_get_downloads({}))
-        fetch.assert_not_called()
-    assert not result["success"] and not list(documents.iterdir())
-    assert result["limits"] == {**advertised, "collectorArtifactBytes": 200}
-    assert "limit" in result["error"]
-    assert not result["failed"][0]["retryable"]
+def test_switching_back_needs_a_snapshot_then_uses_the_official_tool(agent):
+    agent.server.open("pop")
+    agent.do("browser_snapshot")
+    agent.do("browser_tabs", {"action": "switch", "tab_id": "main"})
+    assert agent.server.actions("activate")[0][0] == "main"
+    assert "Nothing was sent" in agent.do("browser_click", {"ref": "e1"})["error"]
+    agent.do("browser_snapshot")
+    agent.do("browser_click", {"ref": "e1"})
+    assert [name for name, _ in agent.reached][-2:] == ["browser_snapshot", "browser_click"]
 
 
-def test_current_pdf_does_not_trigger_a_second_poll_in_window_wrapper():
-    _env()
-    plugin, client, action, _ = _windows()
-    action(read_only=True)
-    original_get = client.get
-    polls = []
-    def get(path, params=None):
-        if path.endswith("/downloads"):
-            polls.append(path)
-            return {"downloads": [dict(id="pdf", filename="book.pdf", state="completed")]}
-        return original_get(path, params)
-    client.get = get
-    client.bodies["pdf"] = b"%PDF-test"
-    result = json.loads(plugin.handle_get_downloads({"current_pdf": True}))
-    assert result["files"][0]["filename"] == "book.pdf" and len(polls) == 1
-    assert client.calls == [("POST", "/tabs/opener/fetch-current-resource")]
+def test_what_only_works_in_the_main_window_says_so(agent):
+    agent.server.open("pop")
+    agent.do("browser_snapshot")
+    for name in ("browser_vision", "browser_get_images"):
+        assert "tab_id=main" in agent.do(name, {"question": "?"})["error"]
+    assert "tab_id=main" in agent.do("browser_vault", {"action": "fill"})["error"]
+    assert agent.do("browser_vault", {"action": "list"})["success"]
+    agent.host_settings["browser.restrict_evaluate"] = True
+    assert "restrict_evaluate" in agent.do("browser_console", {"expression": "1"})["error"]
 
 
-def test_unicode_titles_fit_filesystem_and_preserve_extensions():
-    plugin, client, _, _, documents = _env()
-    client.downloads = [dict(id=str(n), filename="e\u0301"+"📚"*160+".epub", state="completed") for n in range(2)]
-    client.bodies = {"0": b"first", "1": b"second"}
-    result = json.loads(plugin.handle_get_downloads({}))
-    assert len(result["files"]) == len(list(documents.iterdir())) == 2
-    for file in result["files"]:
-        assert file["filename"].startswith("é") and file["filename"].endswith(".epub")
-        assert len(file["filename"].encode()) <= 255
+def test_navigation_returns_to_the_main_window(agent):
+    agent.server.open("pop")
+    agent.do("browser_snapshot")
+    agent.do("browser_navigate", {"url": "https://shop.example/2"})
+    agent.do("browser_click", {"ref": "e1"})
+    assert agent.reached[-1][0] == "browser_click"
 
 
-def test_parallel_polls_commit_one_copy():
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-    plugin, client, _, _, documents = _env()
-    client.downloads = [dict(id="book", filename="book.epub", state="completed")]
-    client.bodies["book"] = b"book"
-    barrier = Barrier(2, timeout=5)
-    def poll():
-        barrier.wait()
-        return json.loads(plugin.handle_get_downloads({}))
-    with ThreadPoolExecutor(max_workers=2) as pool, patch.object(client, "request", wraps=client.request) as fetch:
-        results = [job.result(timeout=10) for job in (pool.submit(poll), pool.submit(poll))]
-        fetch.assert_called_once()
-    assert sum(len(result["files"]) for result in results) == len(list(documents.iterdir())) == 1
+def test_closed_main_window_leaves_the_other_one_usable(agent):
+    agent.server.open("pop")
+    agent.do("browser_snapshot")
+    agent.server.tabs.pop(0)
+    agent.reached.clear()
+    assert agent.do("browser_click", {"ref": "e1"})["success"] and not agent.reached
+    assert "browser_navigate" in agent.do("browser_vision", {"question": "?"})["error"]
 
 
-def _isolated_test(fn):
-    @functools.wraps(fn)
-    def run():
-        previous = dict(os.environ)
-        with tempfile.TemporaryDirectory(prefix="camofox-tests-") as temporary:
-            try:
-                os.environ["CAMOFOX_TEST_ROOT"] = temporary
-                fn()
-            finally:
-                os.environ.clear()
-                os.environ.update(previous)
-    return run
+def test_server_down_never_sends_an_action_to_the_wrong_window(agent):
+    agent.server.open("pop")
+    agent.do("browser_snapshot")
+    agent.reached.clear()
+    agent.server.down = True
+    assert "did not answer" in agent.do("browser_click", {"ref": "e1"})["error"] and not agent.reached
 
 
-for _name, _function in list(globals().items()):
-    if _name.startswith("test_") and callable(_function):
-        globals()[_name] = _isolated_test(_function)
+def test_last_window_closed_then_browsing_again(agent):
+    agent.server.tabs.clear()
+    assert "browser_navigate first" in agent.do("browser_links")["error"]
+    agent.browse()
+    agent.reached.clear()
+    assert agent.do("browser_click", {"ref": "e1"})["success"] and agent.reached
 
 
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)
+def test_open_and_close(agent):
+    assert agent.do("browser_tabs", {"action": "open", "url": "https://b.example/"})["tab_id"] == "opened"
+    assert "Nothing was sent" in agent.do("browser_press", {"key": "Enter"})["error"]
+    assert agent.do("browser_tabs", {"action": "close", "tab_id": "opened"})["current_tab_id"] == "main"
+
+
+def test_other_tools_and_tasks_without_a_tab_pass_through(agent):
+    assert agent.do("read_file")["success"] and agent.do("browser_click", {"ref": "e1"}, task="other")["success"]
+
+
+@pytest.mark.parametrize("count,threshold", [(400, 3000), (1400, 3000), (3000, 15000), (3000, 200000)])
+def test_long_snapshot_of_a_followed_window_is_read_to_the_end(agent, count, threshold):
+    rows = [f"- row {i} é😀 " + "x" * (i % 90) for i in range(count)]
+    units = "\n".join(rows).encode("utf-16-le")
+
+    def window(sent):  # camofox-browser's lib/snapshot.js
+        cut = lambda a, b=None: units[2 * a:None if b is None else 2 * b].decode("utf-16-le", "surrogatepass")
+        total, budget = len(units) // 2, 80_000 - 5000 - 200
+        if total <= 80_000:
+            return {"snapshot": cut(0), "truncated": False, "totalChars": total}
+        start = min(sent["offset"], total - 5000)
+        end = start + budget
+        more = end < total - 5000
+        marker = f"\n[... truncated at char {end} of {total}. ...]\n" if more else "\n"
+        return {"snapshot": cut(start, end) + marker + cut(total - 5000), "truncated": True, "totalChars": total,
+                "hasMore": more}
+    agent.host_settings["browser.snapshot_threshold"] = threshold
+    agent.server.routes["snapshot"] = window
+    agent.server.open("pop")
+    seen, result = [], agent.do("browser_snapshot")
+    while True:
+        seen += result["snapshot"].split("\n")
+        if "next_offset" not in result:
+            break
+        result = agent.do("browser_snapshot", {"offset": result["next_offset"]})
+    assert seen == rows
+
+
+# ---- Downloads ----
+
+def test_click_returns_its_download_once(agent):
+    result = agent.do("browser_click", {"ref": "e1"}, effect=lambda: agent.server.download("main", "bill", b"%PDF"))
+    file = result["downloads"]["files"][0]
+    assert pathlib.Path(file["path"]).read_bytes() == b"%PDF" and file["sha256"] == hashlib.sha256(b"%PDF").hexdigest()
+    assert oct(os.stat(file["path"]).st_mode)[-3:] == "600"
+    assert agent.do("browser_get_downloads")["files"] == []
+
+
+def test_same_name_never_overwrites(agent):
+    (agent.home / "cache" / "documents" / "bill.pdf").write_bytes(b"old")
+    agent.server.download("main", "bill", b"new")
+    assert agent.do("browser_get_downloads")["files"][0]["filename"] != "bill.pdf"
+    assert (agent.home / "cache" / "documents" / "bill.pdf").read_bytes() == b"old"
+
+
+def test_opener_download_survives_the_popup_it_opened(agent):
+    def effect():
+        agent.server.download("main", "bill", state="in_progress")
+        agent.server.open("pop")
+    assert agent.do("browser_click", {"ref": "e1"}, effect=effect)["downloads"]["in_progress"] == ["bill.pdf"]
+    agent.server.files["main"][0]["state"], agent.server.bodies["bill"] = "completed", b"late"
+    result = agent.do("browser_get_downloads")
+    assert result["files"][0]["tab_id"] == "main"
+
+
+def test_corrupt_transfer_is_dropped_and_retried_only_on_request(agent):
+    agent.server.download("main", "bill", b"bad", bytes=4, sha256=hashlib.sha256(b"good").hexdigest())
+    failed = agent.do("browser_click", {"ref": "e1"})["downloads"]["failed"][0]
+    assert failed["retryable"] and not documents(agent)
+    assert "downloads" not in agent.do("browser_press", {"key": "Tab"})
+    agent.server.bodies["bill"] = b"good"
+    assert agent.do("browser_get_downloads")["files"]
+
+
+def test_denied_transfer_is_final_and_leaks_nothing(agent):
+    agent.server.download("main", "bill", Response(403, {"error": "secret detail"}))
+    result = agent.do("browser_get_downloads")
+    assert not result["success"] and "secret" not in json.dumps(result) and not result["failed"][0]["retryable"]
+    assert not agent.do("browser_get_downloads").get("failed")
+
+
+def test_size_limit_stops_the_stream(agent):
+    services = FakeServices(settings={"max_download_bytes": 10}, profile_home=agent.home).to_services()
+    chunks = iter([b"x" * 8, b"x" * 8, b"never read"])
+    with pytest.raises(module.files._TooLarge):
+        module.files.save(services, {"filename": "big"}, chunks)
+    assert not documents(agent) and next(chunks) == b"never read"
+
+
+def test_large_download_is_streamed(agent):
+    chunk = b"\0" * 1024 * 1024
+    agent.server.download("main", "big", Response(body=(chunk for _ in range(64))), bytes=64 * len(chunk))
+    assert agent.do("browser_get_downloads")["files"][0]["bytes"] == 64 * len(chunk)
+
+
+def test_pdf_on_screen(agent):
+    def capture(sent):
+        agent.server.download("main", "shown", b"%PDF")
+        return {"ok": True}
+    agent.server.routes["fetch-current-resource"] = capture
+    assert agent.do("browser_get_downloads", {"current_pdf": True})["files"][0]["filename"] == "shown.pdf"
+
+
+def test_parallel_polls_return_one_copy(agent):
+    agent.server.download("main", "bill", b"%PDF")
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(agent.do("browser_get_downloads"))) for _ in range(6)]
+    [thread.start() for thread in threads], [thread.join() for thread in threads]
+    assert sum(len(result["files"]) for result in results) == 1 and documents(agent) == ["bill.pdf"]
+
+
+def test_file_names_are_made_safe():
+    assert module.files._filename("../../etc/pass\u202ewd\0.pdf") == "_.._etc_pass_wd_.pdf"
+    name = module.files._filename("é" * 300 + ".pdf")
+    assert name.endswith(".pdf") and len(name.encode()) <= 200
+
+
+# ---- Uploads ----
+
+@pytest.fixture
+def uploads(tmp_path):
+    folder, home = tmp_path / "uploads", tmp_path / "up-home"
+    folder.mkdir(), (home / "cache" / "documents").mkdir(parents=True)
+    return folder, home, FakeServices(settings={"uploads_dir": str(folder), "server_uploads_dir": "/data/uploads"},
+                                      secrets={"CAMOFOX_URL": "http://camofox"}, profile_home=home).to_services()
+
+
+def test_upload_copies_a_cache_file_and_prunes_old_copies(uploads):
+    folder, home, services = uploads
+    old = folder / "hermes-upload-old"
+    old.mkdir(), os.utime(old, (time.time() - 90000,) * 2)
+    (home / "cache" / "documents" / "id.pdf").write_bytes(b"id")
+    path = module.files.stage_upload(services, str(home / "cache" / "documents" / "id.pdf"))
+    assert re.fullmatch(r"/data/uploads/hermes-upload-\w+/id\.pdf", path) and not old.exists()
+    assert (folder / path.removeprefix("/data/uploads/")).read_bytes() == b"id"
+    assert module.can_upload(services)
+
+
+def test_upload_refuses_everything_else(uploads):
+    folder, home, services = uploads
+    (home / ".env").write_text("KEY=1")
+    (home / "cache" / "documents" / "link").symlink_to(home / ".env")
+    for path in (home / ".env", home / "cache" / "documents" / "link", home / "cache" / "documents" / ".." / ".." / ".env",
+                 "/etc/passwd"):
+        with pytest.raises(module.Refused):
+            module.files.stage_upload(services, str(path))
+    assert not list(folder.iterdir())
+
+
+def test_upload_accepts_the_path_a_sandbox_sees(uploads):
+    folder, home, _ = uploads
+
+    class Sandbox(FakePolicy):
+        def cache_path(self, path):
+            return path.replace(str(home), "/root/.hermes")
+    services = FakeServices(settings={"uploads_dir": str(folder)}, profile_home=home, policy=Sandbox()).to_services()
+    (home / "cache" / "documents" / "id.pdf").write_bytes(b"id")
+    (home / ".env").write_text("KEY=1")
+    assert module.files.stage_upload(services, "/root/.hermes/cache/documents/id.pdf").startswith(str(folder))
+    with pytest.raises(module.Refused):
+        module.files.stage_upload(services, "/root/.hermes/cache/documents/../../.env")
+
+
+def test_upload_is_off_without_a_folder(agent):
+    assert not agent.host.is_tool_available("browser_upload_file") and agent.host.is_tool_available("browser_tabs")
+
+
+# ---- Reading and clicking ----
+
+def test_links_filter_and_pages(agent):
+    links = [{"text": f"Doc {i}", "url": f"https://x/{i}.{'pdf' if i % 2 else 'html'}"} for i in range(10)]
+    agent.server.routes["links"] = lambda sent: {
+        "links": links[sent["offset"]:sent["offset"] + sent["limit"]], "pagination": {"total": 10}}
+    result = agent.do("browser_links", {"contains": "PDF", "limit": 3})
+    assert result["total"] == 5 and len(result["links"]) == 3 and result["next_offset"] == 3
+    assert "next_offset" not in agent.do("browser_links", {"offset": 5})
+
+
+def test_actionables_keep_only_useful_keys(agent):
+    agent.server.routes["actionables"] = {
+        "url": "u", "actionables": [{"ref": "e1", "role": "button", "label": "Go", "disabled": False, "box": [1]},
+                                    {"ref": "e2", "visible": False}],
+        "inputs": [{"ref": "e3", "label": "Mail", "inputType": "email", "state": {"visible": True, "readOnly": True}}]}
+    result = agent.do("browser_actionables")
+    assert result["actionables"] == [{"ref": "e1", "role": "button", "label": "Go"}]
+    assert result["inputs"] == [{"ref": "e3", "label": "Mail", "type": "email", "read_only": True}]
+
+
+def test_tables(agent):
+    agent.server.routes["snapshot"] = {"snapshot": "", "structure": {"tables": [
+        {"tableId": "t1", "headers": ["A"], "rowCount": 3, "rows": [[1], [2], [3], [4]]}]}}
+    agent.server.routes["tables/t1/rows"] = {"rows": [{"A": 1}, {"A": 2}], "totalRows": 3, "offset": 0, "fields": ["A"]}
+    assert agent.do("browser_table_rows")["tables"][0]["first_rows"] == [[1], [2], [3]]
+    assert agent.do("browser_table_rows", {"table_id": "t1"})["next_offset"] == 2
+
+
+def test_extract(agent):
+    agent.server.routes["extract"] = lambda sent: {"ok": True, "data": {
+        name: value["x-ref"] for name, value in sent["schema"]["properties"].items()}}
+    assert agent.do("browser_extract", {"fields": {"price": "@e4"}})["data"] == {"price": "e4"}
+
+
+def test_wait(agent):
+    agent.server.routes["wait"] = lambda sent: {"ready": True, "selector": sent.get("selector"), "state": sent.get("state")}
+    assert agent.do("browser_wait", {"selector": "#x"})["snapshot"] == "page main"
+    agent.server.routes["wait"] = {"ready": True}
+    assert "1.20" in agent.do("browser_wait", {"selector": "#x"})["error"]
+    agent.server.routes["wait"] = Response(408, {"code": "selector_timeout"})
+    assert "still open" in agent.do("browser_wait", {"selector": "#x"})["error"]
+
+
+def test_click_css_clicks_only_one_uncovered_match(agent):
+    for found, expected in (({"count": 2, "candidates": ["a", "b"]}, "pass nth"), ({"count": 0}, "0 visible"),
+                            ({"count": 1, "covered_by": "<div>"}, "covered by")):
+        agent.server.routes["evaluate"] = {"result": found}
+        assert expected in agent.do("browser_click_css", {"text": "Send"})["error"]
+    assert not agent.server.actions("click")
+    agent.server.routes["evaluate"] = {"result": {"count": 1, "element": "<div>"}}
+    assert agent.do("browser_click_css", {"text": "Send"})["clicked"] == "<div>" and agent.server.actions("click")
+
+
+# ---- Sites ----
+
+def test_search_follows_the_user_language(agent):
+    agent.do("browser_search", {"site": "wikipedia", "query": "a b&c"})
+    assert agent.reached[-1] == ("browser_navigate", {"url": "https://de.wikipedia.org/wiki/Special:Search?search=a%20b%26c"})
+    agent.do("browser_search", {"site": "amazon", "query": "x"})
+    assert agent.reached[-1][1]["url"] == "https://www.amazon.com/s?k=x"
+
+
+def test_transcript_prefers_a_known_language(agent):
+    asked = []
+
+    def captions(sent):
+        asked.append(sent["languages"][0])
+        titled = {"video_title": "T", "language": "en"} if asked[-1] == "en" else {}
+        return {"status": "ok", "transcript": "x" * 30_001, "video_id": "v1", **titled}
+    agent.server.routes["/youtube/transcript"] = captions
+    result = agent.do("browser_youtube_transcript", {"url": "https://youtu.be/v1"})
+    assert asked == ["de", "en"] and result["language"] == "en" and len(result["transcript"]) == 30_000
+    assert len(pathlib.Path(result["full_transcript"]).read_text()) == 30_001

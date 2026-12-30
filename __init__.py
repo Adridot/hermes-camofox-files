@@ -1,677 +1,351 @@
-"""File upload and download on the official Camofox plugin's tab (camofox-browser >= 1.19.0), its
-windows (popups followed, browser_tabs to list, switch, open and close), and the server's cheaper reads:
-links, actionables, tables, extraction and waiting. browser_click_css clicks what the snapshot gives no
-ref to.
+"""Files, windows and cheaper reads for the Camofox browser, beside the official camofox plugin.
 
-The tools run on the Camofox session of the current task, through the camofox plugin's own tab helpers,
-and stand down if a camofox release ever registers tools of the same name."""
+Written on hermes_sdk only: the tools talk to the Camofox server themselves, on the tab the camofox plugin
+opened for the task, and one tool_execution middleware completes the official browser_* results."""
 
-import base64
-import hashlib
+import functools
 import json
-import os
-import re
-import shutil
-import threading
-import time
-import unicodedata
-import uuid
-from importlib import import_module
+from typing import Annotated, Literal
 from urllib.parse import quote
 
-from requests import HTTPError
+import requests
+from pydantic import Field
 
-from tools.registry import registry
+from hermes_sdk import Plugin, Services, ToolCall, ToolError, middleware
 
-_STAGING_PREFIX = "hermes-upload-"
-_STAGING_TTL_S = 24 * 3600
-_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
-_INACTIVE = '{"success": false, "error": "The camofox plugin is not active."}'
+from . import files, page
+from .server import Browser, Browsers, Refused, Server
 
-BROWSER_UPLOAD_FILE = {
-    "name": "browser_upload_file",
-    "description": "Attach a file to a file-upload field on the current page, then submit the form as usual with browser_click. Without 'ref' the page's file input is used; give 'ref' when a button or drop zone opens the file picker. The file must be under the Hermes cache (received attachments, generated files: cache/documents, cache/images, ...). Requires browser_navigate first.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Path of the file to attach, as your file tools see it (e.g. a received attachment under cache/documents)",
-            },
-            "ref": {
-                "type": "string",
-                "description": "Optional. The element from the snapshot that opens the file picker (e.g. '@e7')",
-            },
-        },
-        "required": ["path"],
-    },
-}
+plugin = Plugin()
+browsers = Browsers()
 
-BROWSER_GET_DOWNLOADS = {
-    "name": "browser_get_downloads",
-    "description": "browser_click saves completed downloads and returns downloads.files. Poll this tool for pending downloads or to retry a transfer from the original capture without clicking again. Returns private cache paths once per download, in_progress, failed (stage and tab_id), and limits in bytes. Use current_pdf=true only once to capture a PDF displayed in the tab. Requires browser_navigate first.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "current_pdf": {
-                "type": "boolean",
-                "description": "Also save the PDF the tab is displaying (default false)",
-            },
-        },
-        "required": [],
-    },
-}
+_READS = {"browser_snapshot", "browser_vision", "browser_get_images", "browser_links", "browser_actionables",
+          "browser_table_rows", "browser_extract"}
+_ACTIONS = {"browser_click", "browser_type", "browser_press", "browser_scroll", "browser_back", "browser_console",
+            "browser_click_css", "browser_upload_file", "browser_wait"}
+# These find their own target instead of using refs, so they need no snapshot first.
+_OTHERS = {"browser_navigate", "browser_vault", "browser_exec", "browser_get_downloads"}
+_OFFICIAL = {"browser_snapshot", "browser_vision", "browser_get_images", "browser_click", "browser_type",
+             "browser_press", "browser_scroll", "browser_back", "browser_console", "browser_vault", "browser_exec"}
+_TAB_GONE = "The browser tab is gone or changed. Call browser_snapshot, or browser_navigate to open the page again."
 
 
-def _camofox():
-    """The camofox plugin's tools module, or None when browser_navigate is not served by it."""
-    entry = registry.get_entry("browser_navigate")
-    if entry is None or entry.toolset != "camofox":
-        return None
-    return import_module(entry.handler.__module__)
+def configured(services: Services) -> bool:
+    return bool(services.secrets.get("CAMOFOX_URL"))
 
 
-def _uploads_dirs(client) -> tuple[str, str]:
-    """``(hermes_side, server_side)`` of the folder the server reads uploads from (its
-    ``CAMOFOX_UPLOADS_DIR``); ``("", "")`` while ``browser.camofox.uploads_dir`` is unset."""
-    cfg = client.get_camofox_config()
-    local = str(cfg.get("uploads_dir") or "").strip()
-    if not local:
-        return "", ""
-    local = os.path.normpath(os.path.expanduser(local))
-    return local, str(cfg.get("server_uploads_dir") or "").strip() or local
+def can_upload(services: Services) -> bool:
+    return configured(services) and bool(files.uploads_dirs(services)[0])
 
 
-def _upload_source(path: str, uploads_dir: str) -> str:
-    """Host path of a file the agent may attach: one under a Hermes cache dir or the uploads dir.
-    Anything else is refused, so a page cannot talk the agent into sending ``.env`` or ``~/.ssh``."""
-    from tools.credential_files import from_agent_visible_cache_path, get_cache_directory_mounts
-    host = os.path.realpath(from_agent_visible_cache_path(os.path.expanduser(path)))
-    roots = [m["host_path"] for m in get_cache_directory_mounts()] + [uploads_dir]
-    if not any(host.startswith(os.path.realpath(root) + os.sep) for root in roots):
-        raise ValueError("path must be a file under the Hermes cache (cache/documents, cache/images, ...) "
-                         "or browser.camofox.uploads_dir")
-    if not os.path.isfile(host):
-        raise FileNotFoundError(f"File not found: {path}")
-    return host
-
-
-def _stage_upload(host_path: str, uploads_dir: str) -> str:
-    """The file's path relative to the uploads dir, copied into a fresh ``hermes-upload-<id>/`` subdir
-    when it lives elsewhere. Copies are kept 24 h: the page may read the file only when the form is sent."""
-    real_dir = os.path.realpath(uploads_dir)
-    if not os.path.isdir(real_dir):
-        raise FileNotFoundError(f"browser.camofox.uploads_dir does not exist: {uploads_dir}")
-    if host_path.startswith(real_dir + os.sep):
-        return os.path.relpath(host_path, real_dir)
-    now = time.time()
-    for entry in os.scandir(real_dir):
-        if (entry.name.startswith(_STAGING_PREFIX) and entry.is_dir(follow_symlinks=False)
-                and now - entry.stat(follow_symlinks=False).st_mtime > _STAGING_TTL_S):
-            shutil.rmtree(entry.path, ignore_errors=True)
-    staging = os.path.join(real_dir, _STAGING_PREFIX + uuid.uuid4().hex[:12])
-    os.mkdir(staging)
-    target = os.path.join(staging, os.path.basename(host_path))
-    shutil.copyfile(host_path, target)
-    return os.path.relpath(target, real_dir)
-
-
-class _DownloadError(ValueError):
-    """Local diagnostic with no response bodies, filenames or signed URLs."""
-
-
-class _CollectorLimitError(_DownloadError):
-    """Polling the same capture cannot change a local byte ceiling."""
-
-
-def _collector_limit():
-    maximum = int(os.environ.get("CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES", 1024 ** 3))
-    if maximum <= 0:
-        raise _DownloadError("Download byte limit must be positive.")
-    return maximum
-
-
-def _download_filename(filename):
-    name = unicodedata.normalize("NFC", str(filename or "").encode("utf-8", "replace").decode())
-    name = _UNSAFE_FILENAME.sub("_", name).strip().lstrip(". ") or "download"
-    stem, ext = os.path.splitext(name)
-    if len(ext.encode()) > 20:
-        stem, ext = name, ""
-    # Leave space for a collision suffix, including with older Camofox servers.
-    return stem.encode()[:200 - len(ext.encode())].decode("utf-8", "ignore") + ext
-
-
-def _save_download_stream(filename, chunks, metadata=None):
-    """Stream into a private file and verify capture invariants before returning its path."""
-    from hermes_constants import get_hermes_dir
-    from tools.credential_files import to_agent_visible_cache_path
-    metadata = metadata or {}
-    maximum = _collector_limit()
-    folder = get_hermes_dir("cache/documents", "document_cache")
-    folder.mkdir(parents=True, exist_ok=True)
-    name = _download_filename(filename)
-    stem, ext = os.path.splitext(name)
-    for candidate in (name, f"{stem}-{uuid.uuid4().hex[:8]}{ext}"):
-        target = folder / candidate
-        try:
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            continue
-        try:
-            count, digest = 0, hashlib.sha256()
-            with os.fdopen(descriptor, "wb") as handle:
-                for chunk in chunks:
-                    if not chunk:
-                        continue
-                    count += len(chunk)
-                    if count > maximum:
-                        raise _CollectorLimitError("Browser capture exceeds the configured download byte limit.")
-                    digest.update(chunk)
-                    handle.write(chunk)
-            actual_digest = digest.hexdigest()
-            if ((metadata.get("bytes") is not None and count != metadata["bytes"])
-                    or (metadata.get("sha256") and actual_digest != metadata["sha256"])):
-                raise _DownloadError("Browser download bytes differ from capture metadata.")
-            return to_agent_visible_cache_path(str(target)), count, actual_digest
-        except BaseException:
-            target.unlink(missing_ok=True)
-            raise
-    raise FileExistsError(f"Could not pick a free name for {name}")
-
-
-def check_upload_available() -> bool:
-    browser = _camofox()
-    return bool(browser and browser.check_camofox_configured() and _uploads_dirs(browser.client)[0])
-
-
-def check_downloads_available() -> bool:
-    browser = _camofox()
-    return bool(browser and browser.check_camofox_configured())
-
-
-def handle_upload_file(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    path = args.get("path")
-    if not isinstance(path, str) or not path.strip():
-        return browser._fail("A file path is required.")
-    local_dir, server_dir = _uploads_dirs(browser.client)
-    if not local_dir:
-        return browser._fail("File upload is off: set browser.camofox.uploads_dir to the folder the Camofox "
-                             "server reads uploads from (its CAMOFOX_UPLOADS_DIR).")
-
-    def upload(session):
-        relative = _stage_upload(_upload_source(path, local_dir), local_dir)
-        body = {"userId": session["user_id"], "path": server_dir.rstrip("/") + "/" + relative.replace(os.sep, "/")}
-        if args.get("ref"):
-            body["ref"] = str(args["ref"]).lstrip("@")
-        data = browser.client.post(browser.client.tab_path(session, "upload"), body)
-        if data.get("ok") is False or data.get("success") is False:
-            return browser._fail(data.get("error") or "Camofox could not attach the file.")
-        return browser._dumps({"success": True, "uploaded": os.path.basename(path), "via": data.get("via", "")})
-
-    return browser._with_tab(kwargs.get("task_id"), upload)
-
-
-def _download_content(client, session, item, inline_cache, limits):
-    """Use the documented inline route only for an existing completed capture's 404."""
-    download_id = str(item["id"])
-    try:
-        response = client.request(
-            "get", client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
-            params=client.user_params(session), stream=True, timeout=(15, 120),
-        )
-        return response, "content"
-    except HTTPError as error:
-        if error.response is None or error.response.status_code != 404:
-            raise
-
-    # Older server/plugin combinations can list a completed capture while the
-    # binary content route cannot resolve it. Keep the same authenticated tab,
-    # owner and 20 MiB inline limit; verify the bytes against capture metadata.
-    maximum = min(20 * 1024 * 1024, limits.get("inlineBytes", 20 * 1024 * 1024), limits["collectorArtifactBytes"])
-    if not isinstance(item.get("bytes"), int) or not 0 <= item["bytes"] <= maximum:
-        raise _DownloadError("The browser capture exceeds the inline limit after HTTP 404.")
-    if "by_id" not in inline_cache:
-        # This endpoint returns every eligible body in this tab, even for one 404.
-        inline_cache["by_id"] = {}  # never refetch the full list if that request fails
-        listed = client.get(
-            client.tab_path(session, "downloads"),
-            params={**client.user_params(session), "includeData": "true", "maxBytes": maximum},
-        )
-        inline_cache["by_id"] = {str(entry.get("id")): entry for entry in listed.get("downloads", [])}
-    inline = inline_cache["by_id"].pop(download_id, None)
-    if inline and inline.get("dataSkipped") == "max_bytes_exceeded":
-        # The service bounds the whole inline response. Fetch only this omitted
-        # capture, on the same authenticated tab, rather than replaying the batch.
-        listed = client.get(
-            client.tab_path(session, "downloads"),
-            params={**client.user_params(session), "includeData": "true", "maxBytes": maximum,
-                    "downloadId": download_id},
-        )
-        inline = next((entry for entry in listed.get("downloads", [])
-                       if str(entry.get("id")) == download_id), None)
-    if not inline or inline.get("state") != "completed" or inline.get("failure"):
-        raise _DownloadError("The completed browser capture is no longer available.")
-    encoded = inline.get("dataBase64")
-    if not isinstance(encoded, str) or len(encoded) > 4 * ((maximum + 2) // 3):
-        raise _DownloadError("The browser capture has no bounded inline content.")
-    content = base64.b64decode(encoded, validate=True)
-    if (len(content) > maximum or len(content) != item.get("bytes")
-            or not item.get("sha256")
-            or hashlib.sha256(content).hexdigest() != item["sha256"]):
-        raise _DownloadError("Browser download bytes differ from capture metadata.")
-    return content, "inline_compatibility"
-
-
-def _download_failure(stage, exc):
-    """Expose the failed step without leaking request URLs, response text or credentials."""
+def _explain(services: Services, exc: Exception) -> str:
+    if isinstance(exc, Refused):
+        return str(exc)
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    if isinstance(exc, _DownloadError):
-        message = str(exc)
-    elif isinstance(status, int):
-        message = f"HTTP {status} during download {stage}."
-    else:
-        message = f"Download {stage} failed ({type(exc).__name__})."
-    failure = {"stage": stage, "error": message, "retryable": status not in (401, 403)}
-    if stage == "transfer":
-        failure.update(capture_state="completed", transfer_state="failed")
-    if isinstance(exc, _CollectorLimitError):
-        failure.update(retryable=False, hint="Preserve the capture and report the collector limit.")
-    elif failure["retryable"]:
-        failure["hint"] = "Keep the tab. Retry browser_get_downloads once without current_pdf or another click."
-    else:
-        failure["hint"] = "Access denied. Do not retry or use another route."
-    return failure
+    if status in (404, 410):
+        return _TAB_GONE
+    if status is None and isinstance(exc, requests.RequestException):
+        return f"The Camofox server did not answer ({type(exc).__name__})."
+    return services.redaction.redact(str(exc)) or type(exc).__name__
 
 
-def _collect_downloads(browser, session, automatic=False) -> dict:
-    """Save this tab's new completed downloads (each once: the server keeps one 15 min) and report the rest.
-    ``automatic`` (after an action) leaves a transfer that already failed to browser_get_downloads."""
-    client = browser.client
-    listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
-    limits = {key: value for key, value in (listed.get("limits") or {}).items()
-              if key in {"artifactBytes", "cacheBytes", "inlineBytes"} and type(value) is int and value > 0}
-    limits["collectorArtifactBytes"] = _collector_limit()
-    seen = session.setdefault("saved_downloads", set())
-    failed_transfers = session.setdefault("failed_transfers", set())
-    inline_cache = {}
-    files, pending, failed = [], [], []
-    for item in listed.get("downloads") or []:
-        download_id = str(item.get("id") or "")
-        if not download_id or download_id in seen or (automatic and download_id in failed_transfers):
-            continue
-        filename = item.get("filename") or item.get("suggestedFilename") or ""
-        if item.get("failure") or item.get("state") == "failed":
-            seen.add(download_id)
-            entry = {"filename": filename, "error": str(item.get("failure") or "failed"),
-                     "stage": "capture", "capture_state": "failed", "retryable": False}
-            # blob: downloads (a file built by the page) always fail before camofox-browser 1.20.0.
-            entry["hint"] = ("Do not retry with JavaScript or a screenshot. Click the download link again once; if it still "
-                             "fails, look for a direct link or an e-mail copy of the file, then tell the user what failed.")
-            failed.append(entry)
-        elif item.get("state") == "completed":
+def _tool(available=configured, emoji: str = ""):
+    """Declare a camofox tool whose expected failures reach the model as errors, and whose page content is
+    redacted."""
+    def declare(fn):
+        @functools.wraps(fn)
+        def run(call: ToolCall, *args, **kwargs):
             try:
-                if isinstance(item.get("bytes"), int) and item["bytes"] > limits["collectorArtifactBytes"]:
-                    raise _CollectorLimitError("Browser capture exceeds the configured download byte limit.")
-                content, transfer_method = _download_content(client, session, item, inline_cache, limits)
-                try:
-                    chunks = content.iter_content(chunk_size=1024 * 1024) if transfer_method == "content" else [content]
-                    saved, count, digest = _save_download_stream(filename, chunks, item)
-                finally:
-                    if transfer_method == "content":
-                        content.close()
-            except Exception as exc:
-                failed_transfers.add(download_id)
-                failure = _download_failure("transfer", exc)
-                if not failure["retryable"]:
-                    seen.add(download_id)
-                failed.append({"filename": filename, **failure})
-                continue
-            seen.add(download_id)
-            files.append({"path": saved, "filename": os.path.basename(saved), "bytes": count, "sha256": digest,
-                          "capture_state": "completed", "transfer_state": "completed", "delivery_state": "not_attempted",
-                          "transfer_method": transfer_method,
-                          "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
-        else:
-            pending.append(filename)
-    result = {"files": browser.policy.redact_output(files), "limits": limits}
-    if pending:
-        result["in_progress"] = browser.policy.redact_output(pending)
-        result["note"] = "Some downloads are still running: call browser_get_downloads again shortly."
-    if failed:
-        result["failed"] = browser.policy.redact_output(failed)
-    return result
+                return call.services.redaction.redact_value({"success": True, **fn(call, *args, **kwargs)})
+            except (Refused, requests.RequestException, OSError, ValueError) as exc:
+                return ToolError(_explain(call.services, exc), {"success": False})
+        return plugin.tool(run, available=available, toolset="camofox", emoji=emoji)
+    return declare
 
 
-def _collect_tabs(browser, session, tabs, *, automatic=False):
-    """Keep downloads from both windows even when one fails or closes."""
-    # Click completion and explicit polling can race on the same session.
-    # Serialize the check/save/mark operation only within that session.
-    with session.setdefault("download_lock", threading.Lock()):
-        session.setdefault("saved_downloads", set())
-        session.setdefault("failed_transfers", set())
-        return _collect_tabs_locked(browser, session, tabs, automatic)
+def _browser(call: ToolCall) -> Browser:
+    return browsers.need(call.services, call.task_id)
 
 
-def _collect_tabs_locked(browser, session, tabs, automatic):
-    follow = session.setdefault("download_tabs", set())
-    result = {"success": True, "files": []}
-    missing_tab = None
-    for tab in dict.fromkeys(tabs):
-        try:
-            found = _collect_downloads(browser, {**session, "tab_id": tab}, automatic)
-        except Exception as exc:
-            if (not automatic and tab == session["tab_id"] and isinstance(exc, HTTPError)
-                    and exc.response is not None and exc.response.status_code in (404, 410)):
-                missing_tab = exc
-            found = {"files": [], "failed": [_download_failure("listing", exc)]}
-        if found.get("limits"):
-            result["limits"] = found["limits"]
-        if found.get("in_progress") or any(entry.get("retryable") for entry in found.get("failed", [])):
-            follow.add(tab)
-        elif found["files"] or found.get("failed"):
-            follow.discard(tab)
-        if found.get("in_progress"):
-            result.setdefault("in_progress", []).extend(found["in_progress"])
-            result["note"] = found["note"]
-        for key in ("files", "failed"):
-            if found.get(key):
-                result.setdefault(key, []).extend(dict(entry, tab_id=tab) for entry in found[key])
-    if result.get("failed") and not result["files"] and not result.get("in_progress"):
-        if missing_tab is not None and len(result["failed"]) == 1:
-            raise missing_tab  # preserve Camofox's normal tab resynchronization
-        result.update(success=False, error=result["failed"][0]["error"])
-    return result
+# ---- The official tools, completed ----
 
-
-def handle_get_downloads(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client, current_pdf = browser.client, str(args.get("current_pdf")).lower() == "true"
-
-    def body(session):
-        if current_pdf:
-            client.post(client.tab_path(session, "fetch-current-resource"), {"userId": session["user_id"]})
-        tabs = [session["tab_id"]]
-        if not current_pdf:
-            tabs.extend(session.get("download_tabs", set()) & session.get("known_tabs", set()))
-        result = _collect_tabs(browser, session, tabs)
-        if not (result["files"] or result.get("in_progress") or result.get("failed")):
-            result["note"] = ("No new download. Check the preceding action's downloads.files before clicking again. "
-                              "Use current_pdf=true only for a PDF displayed in the tab.")
-        return browser._dumps(result)
-
-    body.collects_downloads = True
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=not current_pdf)
-
-
-BROWSER_TABS = {
-    "name": "browser_tabs",
-    "description": "Windows and tabs of your browser session. A popup or a link that opens a new window (customer-service chat, message, sign-in) is followed automatically: the tool result then carries 'new_window'. action=list shows every open window; switch goes back to one (it also comes to the front on the user's screen); open loads a URL in a second tab WITHOUT leaving the current page, so a live chat or a half-filled form stays open while you check something else; close closes one you no longer need. After open, switch or a followed window, call browser_snapshot before acting.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["list", "switch", "open", "close"], "description": "Default list."},
-            "tab_id": {"type": "string", "description": "For switch and close: a tab_id from action=list."},
-            "url": {"type": "string", "description": "For open: the URL to load in the new tab."},
-        },
-        "required": [],
-    },
-}
-
-
-def _session_tabs(client, session) -> list:
-    """This session's windows. The server registers a popup under its opener's session key."""
-    tabs = client.get("/tabs", params=client.user_params(session)).get("tabs", [])
-    return [t for t in tabs if isinstance(t, dict) and t.get("tabId") and t.get("listItemId") == session.get("session_key")]
-
-
-def _follow_new_window(client, session):
-    """A window this session has not seen yet becomes the current tab, as a browser brings it to the
-    front; ``None`` when there is none. The first look of a session only records the known windows."""
+@plugin.middleware(middleware.tool_execution)
+def follow_windows(ctx: middleware.MiddlewareContext, event: middleware.ToolExecution, next_call: middleware.Next):
+    """Before and after each browser action, look for a window that opened, so that it becomes current; return
+    the file the action downloaded with its result; never let an action land in a window nobody has read."""
+    name, services = event.tool_name, ctx.services
+    if name not in _READS | _ACTIONS | _OTHERS:
+        return next_call()
+    browser = opened = None
     try:
-        tabs = _session_tabs(client, session)
-    except Exception:
-        return None
-    known, session["known_tabs"] = session.get("known_tabs"), {t["tabId"] for t in tabs}
-    if "download_tabs" in session:
-        session["download_tabs"].intersection_update(session["known_tabs"])
-    new = [t for t in tabs if known is not None and t["tabId"] not in known and t["tabId"] != session["tab_id"]]
-    if not new:
-        return None
-    tab, previous = new[-1], session["tab_id"]
-    session["tab_id"] = tab["tabId"]
-    session["window_needs_snapshot"] = True
-    # A download may start on any of these windows after this look: browser_get_downloads polls them all.
-    session.setdefault("download_tabs", set()).update({previous, *(t["tabId"] for t in new)})
-    return {"tab_id": tab["tabId"], "url": tab.get("url", ""), "title": tab.get("title", ""),
-            "previous_tab_id": previous,
-            "note": "A new window opened and is now the current tab. Call browser_snapshot before clicking; "
-                    "browser_tabs action=switch with previous_tab_id goes back."}
+        browser = browsers.find(services, event.task_id)
+        if browser is not None:
+            opened = browser.look()
+    except (requests.RequestException, ValueError) as exc:
+        # The server is unreachable or confused: only the official tool's own tab is safe to go on with.
+        if browser is not None and (browser.current != browser.home or browser.unread):
+            return _answer({"success": False, "error": _explain(services, exc)})
+        return next_call()
 
-
-def _install_window_follow(browser) -> None:
-    """Wrap the camofox plugin's ``_run_on_tab`` (every tab action and JS evaluation goes through it) so
-    each call first and last looks for a new window, and an action that started a download returns the
-    saved file under 'downloads'. Done once."""
-    original = getattr(browser, "_run_on_tab", None)
-    if original is None or getattr(original, "follows_windows", False):
-        return
-
-    fetch = getattr(browser, "_fetch_snapshot", None)
-    if fetch is not None:
-        def fetch_snapshot(session, offset=0):
-            tab = session["tab_id"]
-            snapshot = fetch(session, offset)
-            if session["tab_id"] == tab:  # an empty snapshot counts: a blank window has nothing to show
-                session.pop("window_needs_snapshot", None)
-            return snapshot
-        browser._fetch_snapshot = fetch_snapshot
-
-    def run_on_tab(session, body, *, read_only=False):
-        opened = _follow_new_window(browser.client, session)  # since the last call: late popup, or opened by hand
-        collects = getattr(body, "collects_downloads", False)  # browser_get_downloads sends nothing to the page
-        if session.get("window_needs_snapshot") and not read_only and not collects:
-            # A reference or selector prepared on the opener may also match an ad.
-            refusal = {"success": False, "error": "Window changed. Nothing was sent. "
-                       "Call browser_snapshot on the intended tab before acting."}
-            if opened:
-                refusal["new_window"] = opened
-            return browser._dumps(refusal)
-        out = original(session, body, read_only=read_only)
-        opened = _follow_new_window(browser.client, session) or opened  # opened by this very action
-        downloads = None
-        if not read_only and not collects:
-            # A click can start a file on the opener and open a popup at the same time.
-            # Keep the new window available for legitimate sign-ins and PDF viewers.
-            targets = [session["tab_id"]]
-            if opened and opened.get("previous_tab_id"):
-                targets.insert(0, opened["previous_tab_id"])
-            found = _collect_tabs(browser, session, targets, automatic=True)
-            if found["files"] or found.get("in_progress") or found.get("failed"):
-                downloads = found
-        if not (opened or downloads):
-            return out
+    if browser is not None and browser.unread and name in _ACTIONS and not _only_waits(name, event.args):
+        return _answer({"success": False, "error": "Window changed. Nothing was sent. Call browser_snapshot on the "
+                                                   "intended window before acting."}, new_window=opened)
+    forward = None
+    if browser is not None and browser.current != browser.home and name in _OFFICIAL and not (
+            name == "browser_vault" and event.args.get("action") == "list"):
         try:
-            payload = json.loads(out)
+            result = services.redaction.redact_value(page.replay(services, browser, name, event.args))
+        except (Refused, requests.RequestException, ValueError) as exc:
+            result = {"success": False, "error": _explain(services, exc)}
+    else:
+        forward = next_call()
+        result = _payload(forward)
+    if result is None:
+        return forward
+
+    done = result.get("success") is not False and not result.get("error")
+    downloads = None
+    try:
+        if browser is None:  # the first navigation has just opened the tab
+            browser = browsers.find(services, event.task_id)
+            if browser is not None:
+                browser.known = set()
+        if browser is not None:
+            landed = str(result.get("url") or "") if name == "browser_navigate" and done else None
+            opened = browser.look(landed) or opened
+            if name == "browser_snapshot" and forward is not None and done and opened is None:
+                browser.unread = False
+            if browser.current and name not in _READS and name != "browser_get_downloads":
+                downloads = files.collect(services, browser, automatic=True)
+    except (requests.RequestException, ValueError):
+        pass  # the action itself is done and its result stands
+    if not (opened or downloads) and forward is not None:
+        return forward
+    return _answer(result, new_window=opened, downloads=downloads)
+
+
+def _only_waits(name: str, args) -> bool:
+    return name == "browser_wait" and not args.get("dismiss_consent")
+
+
+def _payload(forward: middleware.Forward) -> dict | None:
+    """The tool result as an object, None when it is anything else."""
+    value = forward.value
+    if isinstance(value, str) and not forward.lossy:
+        try:
+            value = json.loads(value)
         except ValueError:
-            return out
-        if not isinstance(payload, dict):
-            return out
-        if opened:
-            payload["new_window"] = opened
-        if downloads:
-            payload["downloads"] = downloads
-        return browser._dumps(payload, default=str)
-
-    run_on_tab.follows_windows = True
-    browser._run_on_tab = run_on_tab
-
-    scroll, steps = getattr(browser, "browser_scroll", None), getattr(browser, "_SCROLL_REPEAT", None)
-    if scroll is None or steps is None:
-        return
-
-    def browser_scroll(direction, task_id=None):
-        """The camofox plugin scrolls in several actions and returns the last result only, which would drop a
-        download or a new window reported by an earlier one. Same steps, one action."""
-        if direction not in ("up", "down"):
-            return scroll(direction, task_id=task_id)
-
-        def body(session):
-            for _ in range(steps):
-                browser.client.post(browser.client.tab_path(session, "scroll"),
-                                    {"userId": session["user_id"], "direction": direction})
-            return browser._dumps({"success": True, "scrolled": direction})
-        return browser._with_tab(task_id, body)
-
-    browser.browser_scroll = browser_scroll
+            return None
+    return dict(value) if isinstance(value, dict) else None
 
 
-def check_tabs_available() -> bool:
-    browser = _camofox()
-    if not (browser and browser.check_camofox_configured()):
-        return False
-    _install_window_follow(browser)  # checked when the tool list is built, once camofox has loaded
-    return True
+def _answer(result: dict, **extra) -> middleware.Return:
+    return middleware.Return(json.dumps({**result, **{key: value for key, value in extra.items() if value}},
+                                        ensure_ascii=False))
 
 
-def handle_tabs(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client, action = browser.client, str(args.get("action") or "list")
-    tab_id, url = str(args.get("tab_id") or ""), str(args.get("url") or "")
+# ---- Files ----
+
+@_tool(can_upload, "📎")
+def browser_upload_file(
+    call: ToolCall,
+    path: Annotated[str, Field(description="File to attach, under the Hermes cache (e.g. cache/documents, "
+                                           "cache/images) or this plugin's uploads folder.")],
+    ref: Annotated[str, Field(description="Optional ref of the file input, or of the button that opens the file "
+                                          "picker. Default: the page's file input.")] = "",
+):
+    """Attach a local file to a form on the current page (a document, a photo). It does not send the form: submit it
+    with browser_click as usual, under the same approval rules. Requires browser_navigate first."""
+    body = {"path": files.stage_upload(call.services, path)}
+    if ref:
+        body["ref"] = ref.lstrip("@")
+    data = _browser(call).post("upload", body)
+    if data.get("ok") is False or data.get("success") is False:
+        raise Refused(data.get("error") or "Camofox could not attach the file.")
+    return {"uploaded": path.rsplit("/", 1)[-1], "via": data.get("via", "")}
+
+
+@_tool(emoji="📥")
+def browser_get_downloads(
+    call: ToolCall,
+    current_pdf: Annotated[bool, Field(description="Capture the PDF the current window displays in the viewer. "
+                                                   "Only when a PDF is on screen and nothing was downloaded.")] = False,
+):
+    """Save the files the browser downloaded into cache/documents and return their paths, to read them or send them
+    with MEDIA:<path>. A click that starts a download already returns it under 'downloads': look there first. Each
+    file is returned once. For an in_progress file, call this again without clicking again."""
+    browser = _browser(call)
+    if current_pdf:
+        browser.post("fetch-current-resource", timeout=120)
+    result = files.collect(call.services, browser, automatic=False)
+    if not result:
+        return {"files": [], "note": "No new download. Check the preceding action's downloads.files before clicking "
+                                     "again. Use current_pdf=true only for a PDF displayed in the window."}
+    failed = result.get("failed")
+    if failed and not (result.get("files") or result.get("in_progress")):
+        return {"success": False, "error": failed[0]["error"], **result}
+    return {"files": [], **result}
+
+
+# ---- Windows ----
+
+@_tool(emoji="🗂️")
+def browser_tabs(
+    call: ToolCall,
+    action: Annotated[Literal["list", "switch", "open", "close"], Field(description="Default list.")] = "list",
+    tab_id: Annotated[str, Field(description="For switch and close: a tab_id from action=list.")] = "",
+    url: Annotated[str, Field(description="For open: the URL to load in the new tab.")] = "",
+):
+    """Windows and tabs of your browser session. A popup or a link that opens a new window (customer-service chat,
+    message, sign-in) is followed automatically: the tool result then carries 'new_window'. action=list shows every
+    open window; switch goes back to one (it also comes to the front on the user's screen); open loads a URL in a
+    second tab WITHOUT leaving the current page, so a live chat or a half-filled form stays open while you check
+    something else; close closes one you no longer need. After open, switch or a followed window, call
+    browser_snapshot before acting. browser_vision and browser_get_images only see the main window."""
+    browser = _browser(call)
+    if action == "open":
+        target = call.services.policy.check_navigation(url)
+        if target.get("error") or not target.get("url"):
+            raise Refused(target.get("error") or "Give a URL to open.")
+        data = browser.server.post("/tabs", {"userId": browser.user, "listItemId": browser.key, "url": target["url"]}, 60)
+        browser.look()
+        browser.use(data["tabId"])
+        if data.get("download") is True:
+            browser.follow.add(browser.current)
+            return {"tab_id": browser.current, "download": True, "note": "Download started: call browser_get_downloads."}
+        return {"tab_id": browser.current, "url": data.get("url") or target["url"],
+                "note": "The new tab is current; the other windows stay open. Call browser_snapshot before acting."}
+    opened = browser.look()
+    tabs = {tab["tabId"]: tab for tab in browser.tabs()}
+    if action == "list":
+        result = {"tabs": [{"tab_id": ident, "url": tab.get("url", ""), "title": tab.get("title", ""),
+                            "current": ident == browser.current} for ident, tab in tabs.items()]}
+        return {**result, "new_window": opened} if opened else result
+    if tab_id not in tabs:
+        raise Refused(f"Unknown tab_id {tab_id!r}: call browser_tabs action=list.")
+    if action == "switch":
+        browser.use(tab_id)
+        try:
+            browser.post("activate")
+        except requests.RequestException:
+            pass  # only brings it to the front on the user's screen; the switch itself is done
+        return {"tab_id": tab_id, "url": tabs[tab_id].get("url", ""), "title": tabs[tab_id].get("title", "")}
+    browser.server.request("DELETE", f"/tabs/{quote(tab_id, safe='')}", params={"userId": browser.user})
+    browser.look()
+    return {"closed": tab_id, "current_tab_id": browser.current or None}
+
+
+# ---- Reading: cheaper than a full snapshot ----
+
+@_tool(emoji="🔗")
+def browser_links(
+    call: ToolCall,
+    contains: Annotated[str, Field(description="Optional filter on link text or URL, e.g. 'pdf', 'contact'.")] = "",
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=200)] = 50,
+):
+    """List the links of the current page (text and URL) without the full snapshot: far fewer tokens when you only need
+    to know where to go next. 'contains' keeps the links whose text or URL contains that text, case ignored.
+    Paginated: pass the returned next_offset to see more. Requires browser_navigate first."""
+    needle, browser = contains.strip().lower(), _browser(call)
+    if needle:  # the server does not filter: take every link, keep the matching ones
+        links = [link for link in browser.get("links", offset=0, limit=5000).get("links") or []
+                 if needle in f"{link.get('text', '')} {link.get('url', '')}".lower()]
+        total, links = len(links), links[offset:offset + limit]
+    else:
+        data = browser.get("links", offset=offset, limit=limit)
+        links = data.get("links") or []
+        total = (data.get("pagination") or {}).get("total", len(links))
+    result = {"total": total, "offset": offset, "links": links}
+    return {**result, "next_offset": offset + len(links)} if links and offset + len(links) < total else result
+
+
+@_tool(emoji="👆")
+def browser_actionables(call: ToolCall, limit: Annotated[int, Field(ge=1, le=200)] = 40):
+    """List only what can be clicked or filled on the current page (links, buttons, menus, text inputs), each with its
+    ref for browser_click / browser_type. Lighter than browser_snapshot when you just need to pick the next action;
+    use browser_snapshot to read the page text. Requires browser_navigate first."""
+    data = _browser(call).get("actionables", limit=limit)
+
+    def keep(item: dict, names: dict) -> dict:
+        return {key: item.get(source) for key, source in names.items() if item.get(source)}
+
+    result = {"url": data.get("url", ""), "actionables": [
+        keep(item, {key: key for key in ("ref", "role", "label", "href", "disabled", "download")})
+        for item in data.get("actionables") or [] if item.get("visible", True)]}
+    inputs = [{**keep(item, {"ref": "ref", "label": "label", "type": "inputType"}),
+               **({"read_only": True} if (item.get("state") or {}).get("readOnly") else {})}
+              for item in data.get("inputs") or [] if (item.get("state") or {}).get("visible", True)]
+    return {**result, "inputs": inputs} if inputs else result
+
+
+@_tool(emoji="📊")
+def browser_table_rows(
+    call: ToolCall,
+    table_id: Annotated[str, Field(description="A table_id from the listing (call without it first).")] = "",
+    offset: Annotated[int, Field(ge=0, description="Row to start from.")] = 0,
+):
+    """Read a data table of the current page as clean rows aligned with its headers (merged cells expanded), page by
+    page. Without table_id: lists the page's tables (table_id, headers, row count, first rows). With table_id: returns
+    rows from 'offset'; pass next_offset for the following ones. Much cheaper and more reliable than reading a table
+    from the snapshot. Requires browser_navigate first."""
+    browser = _browser(call)
+    if not table_id:
+        tables = (browser.get("snapshot").get("structure") or {}).get("tables") or []
+        return {"tables": [{"table_id": table.get("tableId"), "headers": table.get("headers") or table.get("columns") or [],
+                            "rows": table.get("rowCount"), "first_rows": (table.get("rows") or [])[:3]} for table in tables],
+                "note": "Call again with a table_id to read its rows." if tables else "No data table on this page."}
+    data = browser.get(f"tables/{quote(table_id, safe='')}/rows", offset=offset)
+    if data.get("error"):
+        raise Refused(f"{data['error']}: call browser_table_rows without table_id to list the tables.")
+    rows, start, total = data.get("rows") or [], data.get("offset", offset), data.get("totalRows") or 0
+    result = {"table_id": table_id, "fields": data.get("fields") or [], "total_rows": total, "offset": start, "rows": rows}
+    return {**result, "next_offset": start + len(rows)} if rows and total > start + len(rows) else result
+
+
+@_tool(emoji="🧲")
+def browser_extract(
+    call: ToolCall,
+    fields: Annotated[dict[str, str], Field(description='Name -> ref, e.g. {"price": "e12", "title": "e4"}.', min_length=1)],
+):
+    """Read the text of several elements of the current page at once, as a small JSON object: give each value a name and
+    the ref it sits in (refs from the latest browser_snapshot or browser_actionables). Useful to collect the same fields
+    (price, date, status...) on several pages without re-reading each snapshot."""
+    browser = _browser(call)
+    browser.get("snapshot")  # the server resolves refs against its latest snapshot
+    data = browser.post("extract", {"schema": {"type": "object", "properties": {
+        name: {"type": "string", "x-ref": ref.lstrip("@")} for name, ref in fields.items()}}})
+    if data.get("ok") is False:
+        raise Refused(data.get("error") or "Camofox could not extract these fields.")
+    return {"data": data.get("data") or {}}
+
+
+@_tool(emoji="⏳")
+def browser_wait(
+    call: ToolCall,
+    selector: Annotated[str, Field(description="Optional CSS or Playwright selector (Camofox Browser 1.20+).")] = "",
+    state: Annotated[Literal["visible", "hidden", "attached", "detached"],
+                     Field(description="State of the selector to wait for.")] = "visible",
+    timeout_s: Annotated[int, Field(ge=1, le=60)] = 10,
+    dismiss_consent: Annotated[bool, Field(description="Also accept or close a cookie consent banner.")] = False,
+):
+    """Wait for a selector to reach a state, or for the page to settle if no selector is given. Return a fresh snapshot.
+    A selector timeout leaves the tab open."""
+    browser, body = _browser(call), {"timeout": timeout_s * 1000, "dismissConsent": dismiss_consent}
+    if selector:
+        body.update(selector=selector, state=state)
     try:
-        session = client.get_session(kwargs.get("task_id"))
-        if action == "open":
-            url, refusal = browser.policy.navigation_policy_error(url)
-            if refusal is not None:
-                return browser._dumps(refusal)
-            data = client.create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
-            session["tab_id"] = data.get("tabId")
-            session["window_needs_snapshot"] = True
-            session["known_tabs"] = {t["tabId"] for t in _session_tabs(client, session)}
-            if data.get("download") is True:
-                return browser._dumps({"success": True, "tab_id": session["tab_id"], "download": True,
-                                       "note": "Download started. Call browser_get_downloads on this tab."})
-            return browser._dumps({"success": True, "tab_id": session["tab_id"], "url": data.get("url") or url,
-                                   "note": "The new tab is current; the other windows stay open. Call browser_snapshot before acting."})
-        tabs = _session_tabs(client, session)
-        session["known_tabs"] = {t["tabId"] for t in tabs}
-        listing = [{"tab_id": t["tabId"], "url": t.get("url", ""), "title": t.get("title", ""),
-                    "current": t["tabId"] == session["tab_id"]} for t in tabs]
-        if action == "list":
-            return browser._dumps({"success": True, "tabs": listing})
-        if action not in ("switch", "close"):
-            return browser._fail(f"Unknown action {action!r}: list, switch, open or close.")
-        if tab_id not in session["known_tabs"]:
-            return browser._fail(f"Unknown tab_id {tab_id!r}: call browser_tabs action=list.")
-        if action == "switch":
-            if session["tab_id"] != tab_id:  # refs are numbered per window: e1 is another button there
-                session["window_needs_snapshot"] = True
-            session["tab_id"] = tab_id
-            try:
-                client.post(client.tab_path(session, "activate"), {"userId": session["user_id"]})
-            except Exception:
-                pass  # only brings it to the front on the user's screen; the switch itself is done
-            tab = next(t for t in listing if t["tab_id"] == tab_id)
-            return browser._dumps({"success": True, "tab_id": tab_id, "url": tab["url"], "title": tab["title"]})
-        client.delete(f"/tabs/{tab_id}", client.user_params(session))
-        if session["tab_id"] == tab_id:
-            client.resync_tab(session)
-            session["window_needs_snapshot"] = True
-        return browser._dumps({"success": True, "closed": tab_id, "current_tab_id": session["tab_id"]})
-    except Exception as e:
-        return browser._fail(str(e))
+        data = browser.post("wait", body, timeout_s + 15)
+    except requests.HTTPError as exc:
+        if selector and exc.response is not None and exc.response.status_code == 408:
+            raise Refused("Selector timed out; the tab is still open. Inspect it before acting.") from None
+        raise
+    if selector and (data.get("selector") != selector or data.get("state") != state):
+        raise Refused("The server did not confirm the requested selector. It needs Camofox Browser 1.20 or later.")
+    return {"ready": bool(data.get("ready")), **page.snapshot(call.services, browser)}
 
 
-# ---- Reading tools: cheaper than a full snapshot (camofox-browser routes the official plugin leaves out) ----
-
-BROWSER_LINKS = {
-    "name": "browser_links",
-    "description": "List the links of the current page (text and URL) without the full snapshot: far fewer tokens when you only need to know where to go next. 'contains' keeps the links whose text or URL contains that text (case ignored). Paginated: pass the returned next_offset to see more. Requires browser_navigate first.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "contains": {"type": "string", "description": "Optional filter on link text or URL (e.g. 'pdf', 'contact', '2026')."},
-            "offset": {"type": "integer", "description": "Default 0."},
-            "limit": {"type": "integer", "description": "Default 50, at most 200."},
-        },
-        "required": [],
-    },
-}
-
-BROWSER_ACTIONABLES = {
-    "name": "browser_actionables",
-    "description": "List only what can be clicked or filled on the current page (links, buttons, menus, text inputs), each with its ref for browser_click / browser_type. Lighter than browser_snapshot when you just need to pick the next action; use browser_snapshot to read the page text. Requires browser_navigate first.",
-    "parameters": {
-        "type": "object",
-        "properties": {"limit": {"type": "integer", "description": "Default 40, at most 200."}},
-        "required": [],
-    },
-}
-
-BROWSER_TABLE_ROWS = {
-    "name": "browser_table_rows",
-    "description": "Read a data table of the current page as clean rows aligned with its headers (merged cells expanded), page by page. Without table_id: lists the page's tables (table_id, headers, row count, first rows). With table_id: returns rows from 'offset'; pass next_offset for the following ones. Much cheaper and more reliable than reading a table from the snapshot. Requires browser_navigate first.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "table_id": {"type": "string", "description": "A table_id from the listing (call without it first)."},
-            "offset": {"type": "integer", "description": "Row to start from. Default 0."},
-        },
-        "required": [],
-    },
-}
-
-BROWSER_EXTRACT = {
-    "name": "browser_extract",
-    "description": "Read the text of several elements of the current page at once, as a small JSON object: give each value a name and the ref it sits in (refs from the latest browser_snapshot or browser_actionables). Useful to collect the same fields (price, date, status...) on several pages without re-reading each snapshot.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "fields": {
-                "type": "object",
-                "description": "Name -> ref, e.g. {\"price\": \"e12\", \"title\": \"e4\"}.",
-                "additionalProperties": {"type": "string"},
-            },
-        },
-        "required": ["fields"],
-    },
-}
-
-BROWSER_WAIT = {
-    "name": "browser_wait",
-    "description": "Wait for a selector to reach a state, or for the page to settle if no selector is given. Return a fresh snapshot. A selector timeout leaves the tab open.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "selector": {"type": "string", "description": "Optional CSS or Playwright selector (Camofox Browser 1.20+)."},
-            "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"],
-                      "description": "State of the selector to wait for. Default visible."},
-            "timeout_s": {"type": "integer", "description": "Maximum wait in seconds. Default 10, at most 60."},
-            "dismiss_consent": {"type": "boolean", "description": "Also accept/close a cookie consent banner. Default false."},
-        },
-        "required": [],
-    },
-}
-
-BROWSER_CLICK_CSS = {
-    "name": "browser_click_css",
-    "description": "Real mouse click on a VISIBLE element that has no ref in browser_snapshot / browser_actionables: a <div> or <span> acting as a button, an <a> without href, a calendar arrow, an icon. Give its CSS selector, its text, or both. Several matches: the candidates are listed, call again with nth. Covered by a banner or dialog: it says by what, nothing is clicked. Same rules as browser_click for what needs the user's approval. Use it before ever asking the user to click for you, then check the effect with browser_snapshot.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "selector": {"type": "string", "description": "CSS selector, e.g. '#send-message' or '.ui-datepicker-next'."},
-            "text": {"type": "string", "description": "Text the element shows, case ignored, e.g. 'Add a message'."},
-            "nth": {"type": "integer", "description": "Which candidate to click, 1 = the first."},
-        },
-        "required": [],
-    },
-}
+# ---- Clicking what has no ref ----
 
 _CLICK_MARK = "data-hermes-click"
 # Finds the visible matches (open shadow roots included), marks the chosen one and says what covers it. Looking first
@@ -704,195 +378,115 @@ _FIND_JS = """((css, text, nth, mark) => {
 })"""
 
 
-def _int(value, default, low, high):
+@_tool(emoji="🎯")
+def browser_click_css(
+    call: ToolCall,
+    selector: Annotated[str, Field(description="CSS selector, e.g. '#send-message' or '.ui-datepicker-next'.")] = "",
+    text: Annotated[str, Field(description="Text the element shows, case ignored, e.g. 'Add a message'.")] = "",
+    nth: Annotated[int, Field(ge=0, description="Which candidate to click, 1 = the first.")] = 0,
+):
+    """Real mouse click on a VISIBLE element that has no ref in browser_snapshot / browser_actionables: a <div> or <span>
+    acting as a button, an <a> without href, a calendar arrow, an icon. Give its CSS selector, its text, or both. Several
+    matches: the candidates are listed, call again with nth. Covered by a banner or dialog: it says by what, nothing is
+    clicked. Same rules as browser_click for what needs the user's approval. Use it before ever asking the user to click
+    for you, then check the effect with browser_snapshot."""
+    if not (selector.strip() or text.strip()):
+        raise Refused("Give a CSS selector, a text, or both.")
+    browser = _browser(call)
+    arguments = ", ".join(json.dumps(value) for value in (selector.strip(), text.strip(), nth, _CLICK_MARK))
     try:
-        return min(max(int(value), low), high)
-    except (TypeError, ValueError):
-        return default
-
-
-def handle_links(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client, needle = browser.client, str(args.get("contains") or "").strip().lower()
-    offset, limit = _int(args.get("offset"), 0, 0, 10**6), _int(args.get("limit"), 50, 1, 200)
-
-    def body(session):
-        params = dict(client.user_params(session))
-        if needle:  # the server does not filter: take every link, keep the matching ones
-            params.update(offset=0, limit=5000)
-        else:
-            params.update(offset=offset, limit=limit)
-        data = client.get(client.tab_path(session, "links"), params=params)
-        links, page = data.get("links") or [], data.get("pagination") or {}
-        if needle:
-            links = [l for l in links if needle in f"{l.get('text', '')} {l.get('url', '')}".lower()]
-            total, links = len(links), links[offset:offset + limit]
-        else:
-            total = page.get("total", len(links))
-        result = {"success": True, "total": total, "offset": offset, "links": browser.policy.redact_output(links)}
-        if offset + len(links) < total:
-            result["next_offset"] = offset + len(links)
-        return browser._dumps(result)
-
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
-
-
-def handle_actionables(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client, limit = browser.client, _int(args.get("limit"), 40, 1, 200)
-
-    def body(session):
-        data = client.get(client.tab_path(session, "actionables"), params={**client.user_params(session), "limit": limit})
-        items = [{k: v for k, v in (("ref", a.get("ref")), ("role", a.get("role")), ("label", a.get("label")),
-                                    ("href", a.get("href")), ("disabled", a.get("disabled") or None),
-                                    ("download", a.get("download") or None)) if v}
-                 for a in data.get("actionables") or [] if a.get("visible", True)]
-        result = {"success": True, "url": data.get("url", ""), "actionables": browser.policy.redact_output(items)}
-        inputs = [{k: v for k, v in (("ref", i.get("ref")), ("label", i.get("label")), ("type", i.get("inputType")),
-                                     ("read_only", (i.get("state") or {}).get("readOnly") or None)) if v}
-                  for i in data.get("inputs") or [] if (i.get("state") or {}).get("visible", True)]
-        if inputs:
-            result["inputs"] = browser.policy.redact_output(inputs)
-        return browser._dumps(result)
-
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
-
-
-def handle_click_css(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client = browser.client
-    css, text = str(args.get("selector") or "").strip(), str(args.get("text") or "").strip()
-    nth = _int(args.get("nth"), 0, 0, 10000)
-    if not (css or text):
-        return browser._fail("Give a CSS selector, a text, or both.")
-    find = f"{_FIND_JS}({json.dumps(css)}, {json.dumps(text)}, {nth}, {json.dumps(_CLICK_MARK)})"
-
-    def body(session):
-        try:
-            found = client.post(client.tab_path(session, "evaluate"),
-                                {"userId": session["user_id"], "expression": find}).get("result") or {}
-        except Exception as e:
-            if browser._tab_gone(e):
-                raise
-            return browser._fail(f"The page refused this lookup (invalid CSS selector?): {e}")
-        found = browser.policy.redact_output(found)
-        if found.get("covered_by"):
-            return browser._fail(f"Not clicked: covered by {found['covered_by']}. Close that banner or dialog first "
-                                 "(browser_wait dismiss_consent=true, or browser_press Escape), then retry.")
-        if not found.get("element"):
-            hint = "pass nth" if found.get("count") else "check it with browser_console, or scroll/wait if it loads late"
-            return browser._dumps({"success": False, "error": f"Not clicked: {found.get('count', 0)} visible matches, {hint}.",
-                                   "candidates": found.get("candidates") or []})
-        data = client.post(client.tab_path(session, "click"),
-                           {"userId": session["user_id"], "selector": f"[{_CLICK_MARK}]:visible"})
-        return browser._dumps({"success": True, "clicked": found["element"], "url": data.get("url", "")})
-
-    return browser._with_tab(kwargs.get("task_id"), body)
-
-
-def handle_table_rows(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    client, table_id = browser.client, str(args.get("table_id") or "").strip()
-    offset = _int(args.get("offset"), 0, 0, 10**6)
-
-    def body(session):
-        if not table_id:
-            tables = ((browser._snapshot_data(session).get("structure") or {}).get("tables")) or []
-            listing = [{"table_id": t.get("tableId"), "headers": t.get("headers") or t.get("columns") or [],
-                        "rows": t.get("rowCount"), "first_rows": (t.get("rows") or [])[:3]} for t in tables]
-            note = "Call again with a table_id to read its rows." if listing else "No data table on this page."
-            return browser._dumps({"success": True, "tables": browser.policy.redact_output(listing), "note": note})
-        data = client.get(client.tab_path(session, f"tables/{quote(table_id, safe='')}/rows"),
-                          params={**client.user_params(session), "offset": offset})
-        if data.get("error"):
-            return browser._fail(f"{data['error']} — call browser_table_rows without table_id to list the tables.")
-        rows = data.get("rows") or []
-        result = {"success": True, "table_id": table_id, "fields": data.get("fields") or [],
-                  "total_rows": data.get("totalRows"), "offset": data.get("offset", offset),
-                  "rows": browser.policy.redact_output(rows)}
-        if (data.get("totalRows") or 0) > result["offset"] + len(rows):
-            result["next_offset"] = result["offset"] + len(rows)
-        return browser._dumps(result)
-
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
-
-
-def handle_extract(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    fields = args.get("fields")
-    if not isinstance(fields, dict) or not fields:
-        return browser._fail("'fields' must map names to refs, e.g. {\"price\": \"e12\"}.")
-    schema = {"type": "object",
-              "properties": {str(k): {"type": "string", "x-ref": str(v).lstrip("@")} for k, v in fields.items()}}
-
-    def body(session):
-        browser._snapshot_data(session)  # the server resolves refs against its latest snapshot
-        data = browser.client.post(browser.client.tab_path(session, "extract"),
-                                   {"userId": session["user_id"], "schema": schema})
-        if data.get("ok") is False:
-            return browser._fail(data.get("error") or "Camofox could not extract these fields.")
-        return browser._dumps({"success": True, "data": browser.policy.redact_output(data.get("data") or {})})
-
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=True)
-
-
-def handle_wait(args, **kwargs):
-    browser = _camofox()
-    if browser is None:
-        return _INACTIVE
-    timeout_s = _int(args.get("timeout_s"), 10, 1, 60)
-    dismiss = str(args.get("dismiss_consent")).lower() == "true"
-
-    selector, state = args.get("selector"), args.get("state", "visible")
-    if selector is not None and (not isinstance(selector, str) or not selector.strip()):
-        return browser._fail("Give a non-empty selector.")
-    if state not in ("visible", "hidden", "attached", "detached") or ("state" in args and not selector):
-        return browser._fail("Give a selector and a valid state.")
-
-    def body(session):
-        params = {"userId": session["user_id"], "timeout": timeout_s * 1000, "dismissConsent": dismiss}
-        if selector:
-            params.update(selector=selector, state=state)
-        try:
-            data = browser.client.post(browser.client.tab_path(session, "wait"), params, timeout=timeout_s + 15)
-        except HTTPError as exc:
-            if selector and exc.response is not None and exc.response.status_code == 408:
-                detail = exc.response.json()
-                if detail.get("code") == "selector_timeout" and detail.get("tabKept") is True:
-                    return browser._dumps({"success": False, "ready": False, "tab_kept": True,
-                                           "error": "Selector timed out. Inspect the tab before acting."})
+        found = browser.post("evaluate", {"expression": f"{_FIND_JS}({arguments})"}).get("result") or {}
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (404, 410):
             raise
-        if selector and (data.get("selector") != selector or data.get("state") != state):
-            return browser._fail("The server did not confirm the requested selector. Requires Camofox Browser 1.20+.")
+        raise Refused(f"The page refused this lookup (invalid CSS selector?): {exc}") from None
+    if found.get("covered_by"):
+        raise Refused(f"Not clicked: covered by {found['covered_by']}. Close that banner or dialog first "
+                      "(browser_wait dismiss_consent=true, or browser_press Escape), then retry.")
+    if not found.get("element"):
+        hint = "pass nth" if found.get("count") else "check it with browser_console, or scroll/wait if it loads late"
+        return {"success": False, "error": f"Not clicked: {found.get('count', 0)} visible matches, {hint}.",
+                "candidates": found.get("candidates") or []}
+    data = browser.post("click", {"selector": f"[{_CLICK_MARK}]:visible"})
+    return {"clicked": found["element"], "url": data.get("url", "")}
 
-        return browser._dumps({"success": True, "ready": bool(data.get("ready")), **browser._fetch_snapshot(session)})
 
-    return browser._with_tab(kwargs.get("task_id"), body, read_only=not dismiss)
+# ---- Sites ----
+
+_SEARCH_URLS = {
+    "google": "https://www.google.com/search?q={}",
+    "youtube": "https://www.youtube.com/results?search_query={}",
+    "reddit": "https://www.reddit.com/search.json?q={}&limit=25",
+    "reddit_subreddit": "https://www.reddit.com/r/{}.json?limit=25",
+    "wikipedia": "https://{language}.wikipedia.org/wiki/Special:Search?search={}",
+    "amazon": "https://www.{amazon}/s?k={}",
+    "twitter": "https://twitter.com/search?q={}",
+    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={}",
+    "instagram": "https://www.instagram.com/explore/tags/{}",
+    "tiktok": "https://www.tiktok.com/search?q={}",
+    "spotify": "https://open.spotify.com/search/{}",
+    "twitch": "https://www.twitch.tv/search?term={}",
+    "yelp": "https://www.yelp.com/search?find_desc={}",
+    "netflix": "https://www.netflix.com/search?q={}",
+}  # the sites of camofox-browser's own search macros (lib/macros.js)
 
 
-def register(ctx):
-    tools = (
-        (BROWSER_UPLOAD_FILE, handle_upload_file, check_upload_available, "📎"),
-        (BROWSER_GET_DOWNLOADS, handle_get_downloads, check_downloads_available, "📥"),
-        (BROWSER_TABS, handle_tabs, check_tabs_available, "🗂️"),
-        (BROWSER_LINKS, handle_links, check_downloads_available, "🔗"),
-        (BROWSER_ACTIONABLES, handle_actionables, check_downloads_available, "👆"),
-        (BROWSER_CLICK_CSS, handle_click_css, check_downloads_available, "🎯"),
-        (BROWSER_TABLE_ROWS, handle_table_rows, check_downloads_available, "📊"),
-        (BROWSER_EXTRACT, handle_extract, check_downloads_available, "🧲"),
-        (BROWSER_WAIT, handle_wait, check_downloads_available, "⏳"),
-    )
-    for schema, handler, check, emoji in tools:
-        if registry.get_entry(schema["name"]) is None:
-            ctx.register_tool(name=schema["name"], toolset="camofox", schema=schema, handler=handler,
-                              check_fn=check, emoji=emoji)
+def _language(services: Services) -> str:
+    """The language Hermes answers in, without its region."""
+    code = str(services.host_settings.get("display.language") or "en").replace("_", "-").split("-")[0].lower()
+    return code if code.isascii() and code.isalpha() else "en"
+
+
+@_tool(emoji="🔎")
+def browser_search(
+    call: ToolCall,
+    site: Literal["google", "youtube", "reddit", "reddit_subreddit", "wikipedia", "amazon", "twitter", "linkedin",
+                  "instagram", "tiktok", "spotify", "twitch", "yelp", "netflix"],
+    query: Annotated[str, Field(min_length=1, description="For reddit_subreddit, the subreddit name.")],
+):
+    """Search a site in the Camofox browser and return the results page (like browser_navigate). For an ordinary web
+    search, prefer the web search tool, which is cheaper; use this for sites that block it or need the browser (Google
+    results as a person sees them, YouTube, Reddit, Amazon, LinkedIn...). reddit and reddit_subreddit return Reddit's
+    JSON (compact)."""
+    url = _SEARCH_URLS[site].format(quote(query, safe=""), language=_language(call.services),
+                                    amazon=str(call.services.settings.get("amazon_domain") or "amazon.com"))
+    result = call.services.tools.call("browser_navigate", {"url": url})
+    if not isinstance(result, dict):
+        raise Refused("browser_navigate gave no readable answer.")
+    return result if "success" in result else {"success": "error" not in result, **result}
+
+
+_TRANSCRIPT_CHARS = 30_000
+
+
+@_tool(emoji="📺")
+def browser_youtube_transcript(
+    call: ToolCall,
+    url: Annotated[str, Field(min_length=1, description="youtube.com/watch, youtu.be, shorts or embed URL.")],
+    language: Annotated[str, Field(description="Caption language code. Default: the language Hermes answers in.")] = "",
+):
+    """Get the captions of a YouTube video as timestamped text, without opening the browser or downloading audio. Tries
+    the requested language, then English. Use it to know what a video says before (or instead of) watching it."""
+    server, fallback = Server(call.services), None
+    for code in dict.fromkeys([language.strip() or _language(call.services), "en"]):
+        data = server.post("/youtube/transcript", {"url": url, "languages": [code]}, 180)
+        if data.get("status") != "ok" or not data.get("transcript"):
+            continue
+        # No title = the server fell back to reading the page, which may return any caption track under the
+        # requested language code: trust it only when yt-dlp found nothing in either language.
+        if data.get("video_title"):
+            break
+        fallback = fallback or data
+    else:
+        data = fallback
+    if not data:
+        raise Refused("No captions for this video.")
+    titled, text = bool(data.get("video_title")), call.services.redaction.redact(data["transcript"])
+    result = {"title": data.get("video_title") or "", "video_id": data.get("video_id"),
+              "language": data.get("language") if titled else "unknown", "transcript": text[:_TRANSCRIPT_CHARS]}
+    if len(text) > _TRANSCRIPT_CHARS:
+        saved, *_ = files.save(call.services, {"filename": f"youtube-{data.get('video_id') or 'video'}.txt"}, [text.encode()])
+        result["full_transcript"] = call.services.policy.cache_path(str(saved))
+    if not titled:
+        result["note"] = "Captions read from the page: their language may differ from the one asked."
+    return result

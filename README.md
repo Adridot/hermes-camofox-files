@@ -1,55 +1,55 @@
 # camofox-files
 
 File upload and download for the [Camofox](https://github.com/NousResearch/hermes-official-plugins/tree/main/camofox)
-browser plugin of Hermes Agent, plus popup and tab handling and cheaper ways to read a page. It adds these tools to the `camofox` toolset:
+browser plugin of Hermes Agent, plus popup and tab handling and cheaper ways to read a page. It is written on
+`hermes_sdk` and adds these tools to the `camofox` toolset.
+
+## Files
 
 - **`browser_upload_file(path, ref?)`** attaches a file to the file input of the current page, or to the
   picker the element `ref` opens. Submit the form with `browser_click` as usual.
-- **`browser_get_downloads(current_pdf?)`** saves what the tab downloaded (after a click on a download link)
-  into `cache/documents` and returns the paths, which the agent can read or send back with `MEDIA:<path>`.
-  Each download is returned once per session. `current_pdf: true` first captures the PDF the tab displays
-  in the viewer, the common case of an invoice link that opens instead of downloading.
-  When an action opens another window, the result includes downloads from both windows and gives
-  their `tab_id`. For an `in_progress` file, poll without repeating the click or `current_pdf`.
-  A `failed` entry distinguishes capture, listing and transfer. Retry a retryable transfer once
-  from the same tab with `browser_get_downloads`; later actions do not replay it. A successful file can coexist with a failure
-  in the other window. Concurrent polls in one session share the same saved IDs.
-  The `limits` object shows service limits when provided and the local `collectorArtifactBytes`.
-  A missing binary response (404) permits a bounded inline fallback, with size and SHA-256
-  checks before saving each file. An authorization denial never enables this fallback.
+- **`browser_get_downloads(current_pdf?)`** saves what the browser downloaded into `cache/documents` and returns
+  the paths, which the agent can read or send back with `MEDIA:<path>`. A click that starts a download already
+  returns it under `downloads`; each file is returned once. `current_pdf: true` first captures the PDF the window
+  displays, the common case of an invoice link that opens instead of downloading. A file still `in_progress` is
+  collected by calling the tool again, without another click. A `failed` entry names the step (capture, listing or
+  transfer) and says whether to retry.
 
-- **`browser_tabs(action, tab_id?, url?)`** handles the windows of the session. camofox-browser registers
-  every popup (`window.open`, `target=_blank`, one opened by hand over VNC) under the opener's session, but
-  the official plugin only drives the tab it opened. With this plugin, each `browser_*` call first and last
-  looks for a window it has not seen: it becomes the current tab and the result carries `new_window`
-  (its URL and the `previous_tab_id`). After a window change (followed, `switch`, `open` or `close`), actions are
-  refused until `browser_snapshot` has run, because refs are numbered per window. Reads and
-  `browser_get_downloads` stay available. `list` shows the session's windows, `switch` goes back to one and
-  brings it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat
-  stays open), `close` closes one.
+## Windows
 
-- **`browser_click_css(selector?, text?, nth?)`** clicks a visible element the snapshot gives no ref to: a `<div>`
-  acting as a button, an `<a>` without `href`, a calendar arrow. It looks the element up first, so nothing is
-  clicked when it is missing, ambiguous (the candidates are listed, `nth` picks one) or covered by a banner.
+- **`browser_tabs(action, tab_id?, url?)`**: `list` shows the session's windows, `switch` goes back to one and brings
+  it to the front, `open` loads a URL in a second tab without leaving the current page (a live chat stays open),
+  `close` closes one.
 
-Reading tools, for routes of camofox-browser the official plugin does not call. Each answers with far fewer
-tokens than a full `browser_snapshot`:
+camofox-browser registers every popup (`window.open`, `target=_blank`, one opened by hand over VNC) under its opener's
+session, but the official plugin only drives the tab it opened. With this plugin, a new window becomes the current one
+and the result of the action carries `new_window` (its URL and the `previous_tab_id`). Snapshot, click, type, press,
+scroll, back and console then act on it. After a window change, actions are refused until `browser_snapshot` has run,
+because refs are numbered per window. `browser_vision`, `browser_get_images` and `browser_vault` only work in the main
+window: elsewhere they say so and give the way back.
+
+## Reading and clicking
+
+Each reading tool answers with far fewer tokens than a full `browser_snapshot`:
 
 - **`browser_links(contains?, offset?, limit?)`**: the page's links (text and URL), filtered and paginated.
-- **`browser_actionables(limit?)`**: only what can be clicked or filled, with refs (`/tabs/<id>/actionables`).
+- **`browser_actionables(limit?)`**: only what can be clicked or filled, with refs.
 - **`browser_table_rows(table_id?, offset?)`**: without `table_id`, the page's data tables (headers, row count,
-  first rows); with it, clean rows page by page (`/tabs/<id>/tables/<id>/rows`).
-- **`browser_extract(fields)`**: `{"name": "ref"}` → the text of those elements as one JSON object
-  (`/tabs/<id>/extract`).
-- **`browser_wait(selector?, state?, timeout_s?, dismiss_consent?)`** waits for the page to settle or for a
-  selector to become visible, hidden, attached or detached on 1.20+. A timeout leaves the tab available.
-  When a navigation starts a direct download, use `browser_get_downloads` on that tab to collect it.
-The file tools use the camofox-browser routes `/tabs/<id>/upload`, `/tabs/<id>/downloads` and
-`/tabs/<id>/fetch-current-resource` (camofox-browser 1.19.0 or later), on the same tab and session as the
-other `browser_*` tools. They were proposed for the official plugin
-([hermes-official-plugins#665](https://github.com/NousResearch/hermes-official-plugins/pull/665)) and kept
-out of it so the official toolset stays small: install this plugin only if your agent fills forms or
-fetches documents.
+  first rows); with it, clean rows page by page.
+- **`browser_extract(fields)`**: `{"name": "ref"}` gives the text of those elements as one JSON object.
+- **`browser_wait(selector?, state?, timeout_s?, dismiss_consent?)`** waits for the page to settle, or for a selector to
+  become visible, hidden, attached or detached (camofox-browser 1.20 or later). A timeout leaves the tab open.
+- **`browser_click_css(selector?, text?, nth?)`** clicks a visible element the snapshot gives no ref to: a `<div>`
+  acting as a button, an `<a>` without `href`, a calendar arrow. Nothing is clicked when it is missing, ambiguous (the
+  candidates are listed, `nth` picks one) or covered by a banner.
+
+## Sites
+
+- **`browser_search(site, query)`** opens the results page of a site in the browser: Google, YouTube, Reddit, Wikipedia,
+  Amazon, LinkedIn and the others camofox-browser has a search macro for. Wikipedia follows `display.language`.
+- **`browser_youtube_transcript(url, language?)`** returns a video's captions with timestamps, without opening a tab. It
+  tries the requested language (default: `display.language`), then English. Long ones are also saved in full to
+  `cache/documents`.
 
 ## Install
 
@@ -57,12 +57,13 @@ fetches documents.
 hermes plugins install camofox-files
 ```
 
-The official `camofox` plugin must be installed and enabled, with `CAMOFOX_URL` set.
+It needs Hermes 1.1.0 or later, the official `camofox` plugin installed and enabled, `CAMOFOX_URL` set, and
+camofox-browser 1.19.0 or later (1.20.0 for `browser_wait` selectors and for files a page builds itself, `blob:`).
 
-## Setup
+## Settings
 
-Downloads need nothing more. Upload needs a folder shared with the Camofox server, because the server
-only reads files from its own `CAMOFOX_UPLOADS_DIR`:
+Downloads need none. Upload needs a folder shared with the Camofox server, because the server only reads files from its
+own `CAMOFOX_UPLOADS_DIR`:
 
 ```bash
 docker run -d -p 9377:9377 \
@@ -72,39 +73,42 @@ docker run -d -p 9377:9377 \
 
 ```yaml
 # config.yaml
-browser:
-  camofox:
-    uploads_dir: ~/camofox/uploads      # the folder as Hermes sees it
-    server_uploads_dir: /data/uploads   # the same folder as the server sees it (Docker); omit when identical
+plugins:
+  entries:
+    camofox-files:
+      settings:
+        uploads_dir: ~/camofox/uploads      # the folder as Hermes sees it
+        server_uploads_dir: /data/uploads   # the same folder as the server sees it (Docker); omit when identical
+        # amazon_domain: amazon.co.uk       # default amazon.com
+        # max_download_bytes: 1073741824    # default 1 GiB
+        # user_id: ...                      # only if browser.camofox.user_id is set in config.yaml: the same value,
+        # session_key: ...                  # and browser.camofox.session_key (their CAMOFOX_* variables are read as is)
 ```
 
 `browser_upload_file` is offered only once `uploads_dir` is set.
 
-A download larger than 1 GiB is refused; `CAMOFOX_MAX_DOWNLOAD_ARTIFACT_BYTES` changes that limit.
+## What it reads, writes and changes
 
-## What it reads and writes
-
-- **Network:** only the Camofox server at `CAMOFOX_URL`, through the camofox plugin's own client
-  (same API key, same transport rules). Nothing else.
-- **Upload sources:** only files under a Hermes cache folder (`cache/documents`, `cache/images`, ...) or
-  under `uploads_dir`. Any other path is refused after `realpath`, symlinks included, so a page cannot talk
-  the agent into uploading `.env` or `~/.ssh`. With the Docker terminal backend, `/root/.hermes/cache/...`
-  paths are mapped back to the host.
-- **Writes:** a copy of each uploaded cache file in `uploads_dir/hermes-upload-<id>/`, removed after
-  24 hours (the page may read the file only when the form is sent); downloads in `cache/documents`, never
-  overwriting an existing file, with unsafe characters in the server-given filename replaced.
-- **Coupling:** the tools run on the camofox plugin's tab session through its internal helpers (tested
-  with camofox 1.2.5; 1.2.4 or later is required, earlier versions return snapshots in another form). To follow
-  popups and return the file a click downloaded, it wraps three functions of that plugin in memory:
-  `_run_on_tab`, `_fetch_snapshot` and `browser_scroll`. This changes the official `browser_*` tools while it
-  is enabled: results can carry `new_window` and `downloads`, and an action is refused after a window change
-  until `browser_snapshot` has run. Nothing in Hermes core is touched. If the camofox plugin is missing or inactive, the tools report it and do nothing. If
-  a future camofox release registers tools with the same names, this plugin stands down.
+- **Network:** only the Camofox server at `CAMOFOX_URL`, with `CAMOFOX_API_KEY` when set. That server opens the pages, and
+  for `browser_youtube_transcript` it contacts YouTube.
+- **Upload sources:** only files under a Hermes cache folder (`cache/documents`, `cache/images`, ...) or under
+  `uploads_dir`. Any other path is refused after `realpath`, symlinks included, so a page cannot talk the agent into
+  uploading `.env` or `~/.ssh`. Paths as a sandboxed terminal sees them are mapped back to the host.
+- **Writes:** a copy of each uploaded cache file in `uploads_dir/hermes-upload-<id>/`, removed by a later upload once it
+  is 24 hours old (the page may read the file only when the form is sent); downloads in `cache/documents`, checked
+  against the server's size and SHA-256, never overwriting a file, with unsafe characters in their names replaced.
+- **Official tools:** a `tool_execution` middleware runs around the `browser_*` tools. It adds `new_window` and `downloads`
+  to their results, refuses an action after a window change until `browser_snapshot` has run, and answers them itself
+  while a window other than the main one is current. It patches nothing and imports nothing from Hermes or from the
+  camofox plugin.
+- **Finding the tab:** the camofox plugin does not publish the tab it uses. This plugin derives the same user id and
+  session key from the profile and the task (tested with camofox 1.2.5) and asks the server for their tabs. If a later
+  camofox release changes that derivation, the tools answer "No browser session" and the official ones are untouched.
 
 ## Tests
 
 ```bash
-python tests/test_camofox_files.py   # with hermes-agent on sys.path, or: pytest tests
+pytest tests   # with a hermes-agent checkout (1.1.0 or later) on the Python path
 ```
 
 ## License
